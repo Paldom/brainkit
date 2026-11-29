@@ -67,6 +67,15 @@ Every rung is shipped; rung 2 is opt-in (see below). The bundle is a
 sources, and every level carries its own `index.md` so an agent can descend from
 a map to an archived source instead of searching blind.
 
+A run that mapped a field adds two levels between the topic and its sources.
+researchkit's landscape ledger names every tool, standard and artifact the
+archived pages mention; the topic note lists the field's categories under
+`## Landscape`, each `notes/categories/*.md` page tabulates its members, and
+every name at least two sources carry gets a `notes/entities/*.md` page linking
+those sources. A name with one mention stays a row linked to its one source. On
+a 545-source run that is 19 category pages and 759 entity pages, where the topic
+note alone used to list the 545 sources flat.
+
 ## Why brainkit
 
 - **Portable by construction.** A brain is a folder of markdown in Git: clone

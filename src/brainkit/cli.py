@@ -176,7 +176,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     query.add_argument(
         "--kind",
-        choices=["domain", "subject", "topic", "report", "source", "note"],
+        choices=[
+            "domain",
+            "subject",
+            "topic",
+            "category",
+            "entity",
+            "report",
+            "source",
+            "note",
+        ],
         default=None,
         help="Only return notes of this type",
     )
@@ -236,7 +245,16 @@ def build_parser() -> argparse.ArgumentParser:
     ctx.add_argument("-n", "--limit", type=int, default=5, help="Max hits (default 5)")
     ctx.add_argument(
         "--kind",
-        choices=["domain", "subject", "topic", "report", "source", "note"],
+        choices=[
+            "domain",
+            "subject",
+            "topic",
+            "category",
+            "entity",
+            "report",
+            "source",
+            "note",
+        ],
         default=None,
         help="Only return notes of this type",
     )

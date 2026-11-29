@@ -78,6 +78,8 @@ TOPICS_DIRNAME = "topics"
 SOURCES_DIRNAME = "sources"
 REPORTS_DIRNAME = "reports"
 IMPORTED_DIRNAME = "imported"
+CATEGORIES_DIRNAME = "categories"
+ENTITIES_DIRNAME = "entities"
 SUBJECTS_DIRNAME = "subjects"
 SUBPROJECTS_DIRNAME = "subprojects"
 INDEX_FILENAME = "index.md"
@@ -96,17 +98,36 @@ LEVELS: dict[str, int] = {
     # inform, written by an agent and admitted through ingest-notes.
     "subject": 1,
     "topic": 1,
+    # A run's landscape: the categories of a field, then one page per named
+    # tool or standard that two or more of its sources carry.
+    "category": 2,
+    "entity": 2,
     "report": 2,
     "note": 2,
     "source": 3,
 }
+# Levels a brain lists in its index only once it has some, and their plurals:
+# adding a level must not rewrite every existing brain's index.
+_OPTIONAL_LEVELS = {
+    "subject": "subjects",
+    "category": "categories",
+    "entity": "entities",
+}
+# A name earns its own page once this many of the run's sources carry it; a
+# single mention stays a row on its category page.
+_ENTITY_PAGE_MIN_SOURCES = 2
+_ARTIFACTS_LABEL = "Individual artifacts"
 # Note kinds whose BODY brainkit or a human wrote, as opposed to archived
 # third-party content. Only these carry wiki-link edges.
-_AUTHORED_KINDS = frozenset({"domain", "topic", "note", "subject"})
+_AUTHORED_KINDS = frozenset(
+    {"domain", "topic", "note", "subject", "category", "entity"}
+)
 _LEVEL_DIRNAME = {
     "domain": DOMAINS_DIRNAME,
     "subject": SUBJECTS_DIRNAME,
     "topic": TOPICS_DIRNAME,
+    "category": CATEGORIES_DIRNAME,
+    "entity": ENTITIES_DIRNAME,
     "report": REPORTS_DIRNAME,
     "note": IMPORTED_DIRNAME,
     "source": SOURCES_DIRNAME,
@@ -1362,6 +1383,16 @@ def _ingest_project(
             tags=tags,
         )
 
+    landscape_notes = _ingest_landscape(
+        brain_dir,
+        result,
+        topic=topic,
+        project_name=project_name,
+        node_slug=node_slug,
+        note_by_url=note_by_url,
+        tags=tags,
+    )
+
     skipped_materials = len(skip_reasons)
 
     # Boosted runs: each subprojects/* child is a normal project — recurse so
@@ -1402,6 +1433,7 @@ def _ingest_project(
         citations=citations,
         children=[r.topic_note for r in sub_reports],
         reports=report_notes,
+        landscape=landscape_notes,
         parent=_parent,
         synthesis_failed=synthesis_failed,
         claims=claims,
@@ -1440,6 +1472,19 @@ def _link_text(text: str) -> str:
     return re.sub(r"([\[\]\\])", r"\\\1", " ".join(text.split()))
 
 
+_MD_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+
+
+def _plain(text: str) -> str:
+    """``text`` with markdown links reduced to their label.
+
+    A description is shown on other pages (an index, a parent's list). A
+    relative link inside it would resolve against that page, not its own, and
+    read as a dead link there.
+    """
+    return _MD_LINK.sub(r"\1", text)
+
+
 def _link_line(target: Path, base: Path, title: str, desc: str = "") -> str:
     """``- [title](relative/path.md) — desc``: an OKF §6.1 link.
 
@@ -1450,7 +1495,7 @@ def _link_line(target: Path, base: Path, title: str, desc: str = "") -> str:
     ``/notes/...`` resolves against the host in a rendered GitHub view.
     """
     rel = os.path.relpath(target, base).replace(os.sep, "/")
-    return f"- [{_link_text(title)}]({rel})" + (f" — {desc}" if desc else "")
+    return f"- [{_link_text(title)}]({rel})" + (f" — {_plain(desc)}" if desc else "")
 
 
 def _link_list(paths: list[Path], base: Path) -> str:
@@ -1497,6 +1542,7 @@ def _write_node_note(
     parent: str,
     synthesis_failed: bool = False,
     claims: Sequence[tuple[str, Path | None]] = (),
+    landscape: Sequence[Path] = (),
 ) -> Path:
     """Write one research run's note at the level its shape earns.
 
@@ -1538,6 +1584,10 @@ def _write_node_note(
     body_parts = [summary] if summary else []
     if children:
         body_parts += ["## Topics", _link_list(children, directory)]
+    if landscape:
+        # The field by category: each page lists its tools and standards, and
+        # links the ones with a page of their own.
+        body_parts += ["## Landscape", _link_list(list(landscape), directory)]
     if reports:
         # Without this the report sections are unreachable: nothing links to
         # them, so the pyramid has a rung an agent can only find by search.
@@ -1636,6 +1686,185 @@ def _prune_project_sources(
             _unlink(note_path)
             pruned += 1
     return pruned
+
+
+def _cell(text: object) -> str:
+    """One table cell: a single line with nothing that ends the cell early."""
+    return " ".join(str(text or "").split()).replace("|", "/")
+
+
+def _ingest_landscape(
+    brain_dir: Path,
+    result: Mapping[str, object],
+    *,
+    topic: str,
+    project_name: str,
+    node_slug: str,
+    note_by_url: Mapping[str, Path],
+    tags: list[str] | None = None,
+) -> list[Path]:
+    """Category and entity pages from the run's landscape ledger.
+
+    researchkit's ``publication.landscape.entities`` names every tool,
+    standard and artifact its archived sources mention, each with the URLs
+    that carry the name. A topic note that lists several hundred sources is
+    past what an index can navigate, so the ledger becomes two levels a reader
+    descends: a page per category, and a page per entity that at least
+    ``_ENTITY_PAGE_MIN_SOURCES`` of this run's source notes name. A single
+    mention stays a row on its category page, linked to its one source.
+
+    A row with no archived source is left out: the brain holds what it can
+    show. A pack without a ledger writes nothing and returns ``[]``.
+
+    The way back up is ``parent`` in the frontmatter (category -> run, entity
+    -> category), not a link in the body: a body link from every entity made
+    each category the first inbound link of its own members, and breadcrumbs
+    followed it in circles.
+
+    ponytail: pages are per run, like report sections, so two runs that both
+    name an entity give it two pages. Merge by name across runs when shared
+    brains make that the common case.
+    """
+    publication = result.get("publication")
+    ledger = publication.get("landscape") if isinstance(publication, Mapping) else None
+    rows = ledger.get("entities") if isinstance(ledger, Mapping) else None
+    categories_dir = brain_dir / NOTES_DIRNAME / CATEGORIES_DIRNAME
+    entities_dir = brain_dir / NOTES_DIRNAME / ENTITIES_DIRNAME
+    name_digest = hashlib.sha1(project_name.encode("utf-8")).hexdigest()[:8]
+    prefix = f"{slugify(project_name)[:40] or 'run'}-{name_digest}"
+
+    # label -> [(name, what, aliases, source notes)]
+    grouped: dict[str, list[tuple[str, str, list[str], list[Path]]]] = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, Mapping):
+            continue
+        name = _cell(row.get("name"))
+        urls = row.get("urls")
+        sources = list(
+            dict.fromkeys(
+                note_by_url[str(url)]
+                for url in (urls if isinstance(urls, list) else [])
+                if str(url) in note_by_url
+            )
+        )
+        if not name or not sources:
+            continue
+        label = (
+            _ARTIFACTS_LABEL
+            if row.get("kind") == "instance"
+            else _cell(row.get("category")) or "Other"
+        )
+        aliases = row.get("aliases")
+        grouped.setdefault(label, []).append(
+            (
+                name,
+                _cell(row.get("what")),
+                [_cell(a) for a in aliases] if isinstance(aliases, list) else [],
+                sources,
+            )
+        )
+
+    written: dict[Path, list[Path]] = {categories_dir: [], entities_dir: []}
+    used: set[str] = set()
+
+    def unique(base: str) -> str:
+        slug, n = base, 2
+        while slug in used:
+            slug = f"{base}-{n}"
+            n += 1
+        used.add(slug)
+        return slug
+
+    def rel(target: Path, base: Path) -> str:
+        return os.path.relpath(target, base).replace(os.sep, "/")
+
+    titles: dict[Path, str] = {}
+
+    def title_of(source: Path) -> str:
+        if source not in titles:
+            note = parse_note(source.read_text(encoding="utf-8"))
+            titles[source] = note.title or source.stem
+        return titles[source]
+
+    # Largest category first; the artifacts a field produces after its tools.
+    order = sorted(grouped, key=lambda c: (c == _ARTIFACTS_LABEL, -len(grouped[c]), c))
+    for label in order:
+        members = sorted(grouped[label], key=lambda m: (-len(m[3]), m[0].lower()))
+        category_slug = unique(f"{prefix}--{slugify(label)[:48] or 'category'}")
+        category_path = categories_dir / f"{category_slug}.md"
+        lines = ["| Name | What it is | Sources |", "|---|---|---|"]
+        for name, what, aliases, sources in members:
+            cell = _link_text(name)
+            if len(sources) >= _ENTITY_PAGE_MIN_SOURCES:
+                entity_slug = unique(f"{prefix}--{slugify(name)[:48] or 'entity'}")
+                entity_path = entities_dir / f"{entity_slug}.md"
+                entity_meta: dict[str, object] = {
+                    "title": name,
+                    "slug": entity_slug,
+                    "type": "entity",
+                    "project": project_name,
+                    "parent": category_slug,
+                    "topics": topic,
+                    "category": label,
+                    "source_count": len(sources),
+                }
+                if aliases:
+                    entity_meta["aliases"] = aliases
+                if what:
+                    entity_meta["description"] = _ellipsize(what, _DESC_CHARS)
+                if tags:
+                    entity_meta["tags"] = tags
+                entity_meta["generated"] = _generated()
+                body = [what or name, f"Category: {label} ({topic})"]
+                if aliases:
+                    body.append("Also called: " + ", ".join(aliases))
+                body += [
+                    "## Named by",
+                    "\n".join(
+                        _link_line(source, entities_dir, title_of(source))
+                        for source in sources
+                    ),
+                ]
+                entities_dir.mkdir(parents=True, exist_ok=True)
+                _write_note(entity_path, entity_meta, "\n\n".join(body))
+                written[entities_dir].append(entity_path)
+                cell = f"[{cell}]({rel(entity_path, categories_dir)})"
+            refs = " ".join(
+                f"[{k}]({rel(source, categories_dir)})"
+                for k, source in enumerate(sources[:4], start=1)
+            )
+            lines.append(f"| {cell} | {what or '—'} | {refs} |")
+        names = ", ".join(m[0] for m in members[:6])
+        category_meta: dict[str, object] = {
+            "title": f"{label} ({topic})",
+            "slug": category_slug,
+            "type": "category",
+            "project": project_name,
+            "parent": node_slug,
+            "topics": topic,
+            "entity_count": len(members),
+            "description": _ellipsize(f"{len(members)} named: {names}", _DESC_CHARS),
+        }
+        if tags:
+            category_meta["tags"] = tags
+        category_meta["generated"] = _generated()
+        intro = (
+            f"{len(members)} named by this run's sources, the most-cited first. "
+            "A linked name has a page of its own; the numbers are its sources."
+        )
+        categories_dir.mkdir(parents=True, exist_ok=True)
+        _write_note(category_path, category_meta, intro + "\n\n" + "\n".join(lines))
+        written[categories_dir].append(category_path)
+
+    # Like report sections: stale pages go AFTER the write, so an unchanged
+    # run rewrites nothing and a changed one drops what it no longer has.
+    for directory, paths in written.items():
+        current = {path.name for path in paths}
+        if directory.is_dir():
+            for stale in directory.glob(f"{prefix}--*.md"):
+                if stale.name not in current:
+                    _unlink(stale)
+    return written[categories_dir]
 
 
 def _ingest_report_sections(
@@ -2322,7 +2551,7 @@ def _description(body: str) -> str:
             if not following.strip() or not _is_prose(following):
                 break
             paragraph.append(following)
-        return _ellipsize(" ".join(paragraph), _DESC_CHARS)
+        return _ellipsize(_plain(" ".join(paragraph)), _DESC_CHARS)
     return ""
 
 
@@ -2383,9 +2612,9 @@ def _render_index(brain_dir: Path, *, write_levels: bool = True) -> str:
     # Subjects are counted only once a brain has some, so adding the level
     # did not rewrite every existing brain's index.
     counts = " · ".join(
-        f"{len(by_kind.get(kind, []))} {kind}s"
+        f"{len(by_kind.get(kind, []))} {_OPTIONAL_LEVELS.get(kind, kind + 's')}"
         for kind in LEVELS
-        if kind != "note" and (kind != "subject" or by_kind.get(kind))
+        if kind != "note" and (kind not in _OPTIONAL_LEVELS or by_kind.get(kind))
     )
     lines = [
         "# Brain index",
@@ -3843,7 +4072,15 @@ def _lint_trust(
                 )
 
     # --- shape: hubs that anchor everything, domains too wide to read -------
-    inbound = Counter(t for targets in outgoing.values() for t in targets)
+    # Landscape pages link every source that names an entity: that makes a
+    # list page look like a hub without anyone having leaned on it.
+    inbound = Counter(
+        t
+        for slug, targets in outgoing.items()
+        if slug not in by_slug
+        or by_slug[slug][1].meta.get("type") not in ("category", "entity")
+        for t in targets
+    )
     positive = sorted(n for n in inbound.values() if n)
     if positive:
         median = positive[len(positive) // 2]

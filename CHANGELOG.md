@@ -10,6 +10,15 @@ and this project adheres to
 
 ### Added
 
+- **Landscape pages.** When a researchkit run carries a landscape ledger
+  (`publication.landscape.entities`, each with the `urls` that name it), ingest
+  writes a page per category under `notes/categories/` and a page per entity
+  that at least two of the run's sources name under `notes/entities/`. The topic
+  note lists the categories under `## Landscape`. `parent` in the frontmatter
+  carries the way back up (entity → category → run). Pages are per run and are
+  pruned on re-ingest like report sections. A pack without a ledger is ingested
+  as before, and its index is unchanged.
+
 - **researchkit research-pack contract v2.** Ingest checks the materials
   manifest before writing anything. It accepts v1 (no `schema_version`) and v2,
   and refuses an unknown version, an incomplete pack (`complete` not true) or a
@@ -25,6 +34,11 @@ and this project adheres to
   provenance trail survives later rewrites.
 
 ### Changed
+
+- **Descriptions carry no link syntax.** A note's one-line description is shown
+  on other pages (an index, a parent's list), where a relative link inside it
+  resolved against the wrong page and lint reported a dead link. Links in
+  descriptions are reduced to their label.
 
 - **`context` leaves superseded notes out by default** (the read-path guard). A
   note another note supersedes no longer reaches the answer pack an agent acts

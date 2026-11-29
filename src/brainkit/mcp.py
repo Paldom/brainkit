@@ -54,7 +54,16 @@ _READ_ONLY = {
     "idempotentHint": True,
     "openWorldHint": False,
 }
-_KINDS = ["domain", "subject", "topic", "report", "source", "note"]
+_KINDS = [
+    "domain",
+    "subject",
+    "topic",
+    "category",
+    "entity",
+    "report",
+    "source",
+    "note",
+]
 
 
 def _tool(

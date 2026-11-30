@@ -25,6 +25,7 @@ from brainkit.brain import (
     context_pack,
     hit_record,
     lint,
+    read_ceiling,
     read_note,
     search,
     search_fused,
@@ -62,6 +63,7 @@ _KINDS = [
     "entity",
     "report",
     "source",
+    "record",
     "note",
 ]
 
@@ -276,6 +278,9 @@ class Server:
             raise ToolError(str(e.args[0])) from e
 
     def _lint(self, _args: Mapping[str, object]) -> dict[str, object]:
+        if read_ceiling():
+            # Findings name notes; under a ceiling some of those are hidden.
+            raise ToolError("lint is not available under a sensitivity ceiling")
         findings = lint(self.brain_dir)
         return {
             "schema": SCHEMA,
@@ -323,6 +328,11 @@ class Server:
     def read_resource(self, params: Mapping[str, object]) -> dict[str, object]:
         uri = params.get("uri")
         if uri == "brain://index":
+            if read_ceiling():
+                # The index is a file on disk and names every page, hidden or not.
+                raise RpcError(
+                    -32602, "brain://index is not available under a sensitivity ceiling"
+                )
             path = self.brain_dir / "index.md"
             if not path.is_file() or not path.resolve().is_relative_to(
                 self.brain_dir.resolve()

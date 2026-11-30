@@ -8,6 +8,207 @@ and this project adheres to
 
 ## [Unreleased]
 
+A brain can now be a whole project's. A **workspace** holds many research runs,
+the project context that keeps arriving, other projects linked as context, and
+the agent sessions the work was done in. It moves between machines, runs its own
+jobs, and keeps the project's **targets** (a repository's docs, a report, an
+article) up to date from what it knows, by plan or by pull request. The brain
+stays private; a target may be public. A bare bundle and every `--brain` call
+work as before. Guide: `docs/workspace.md`; reasoning: `docs/design/`.
+
+### Added
+
+- **Workspaces.** `brainkit init` creates a project folder with a profile
+  (`brainkit.toml`), a rulebook (`RULES.md`) and the bundle; an existing
+  `brain/` is adopted untouched. Commands find the workspace by walking up from
+  the current directory, or with `--workspace NAME|PATH` /
+  `$BRAINKIT_WORKSPACE`. `brainkit workspaces` lists the ones this machine
+  knows.
+- **Configuration in three layers**: `.brainkit/local.toml` (this machine),
+  `brainkit.toml` (travels with the workspace), `~/.config/brainkit/config.toml`
+  (the machine's name and `[defaults]` that `init` writes into every new
+  profile). `brainkit config [KEY]` shows the effective value and the layer it
+  comes from.
+- **Bronze and records.** `brainkit capture` keeps an original verbatim in
+  `raw/` with an envelope (channel, id, revision, when it happened,
+  participants, sensitivity). `brainkit normalize` files the latest revision of
+  each item as a `type: record` note without a model: Markdown, text, VTT/SRT
+  (speaker turns in timed sections), EML, HTML, JSON chat exports; PDF and
+  Office formats through `pdftotext`/`pandoc` when present. A record ranks and
+  is cited like a source and counts as evidence for a derivation chain.
+  `brainkit tombstone` hides a record whose item is gone at its source.
+- **Research packs are bronze.** In a workspace `ingest` also keeps the pack
+  under `raw/research/`.
+- **One writer per path.** The profile names one writer machine; every other
+  machine is a mirror. The rule is enforced in the library's write lock
+  (`NotWriterError`), so every caller obeys it. On a mirror `capture` and
+  `ingest` publish to that machine's inbox for the writer to admit,
+  `ingest-notes --namespace …` is forwarded to the writer over ssh, and
+  `rebuild`/`normalize` refuse.
+- **`brainkit sync`**: rsync over ssh (or to a local path). A machine pushes the
+  subtrees it owns, never deleting on the writer, and pulls what the writer owns
+  as an exact copy. A local edit of a writer-owned file is set aside under
+  `.brainkit/conflicts/` first, including a brain that was already in the folder
+  before its first sync.
+- **Sessions.** `brainkit session capture --hook` (called by the plugin's new
+  Stop, PreCompact and SessionEnd hooks) copies a Claude Code transcript into
+  `sessions/<machine>/` as it grows. `session list`, `session brief` and
+  `session resume`: on another machine the transcript is installed where its
+  Claude Code looks and continued under a new id (`--fork-session`), with the
+  lineage recorded. `session hooks` prints the settings for use without the
+  plugin.
+- **Jobs.** `brainkit jobs install` writes one launchd agent or systemd user
+  timer that calls `jobs tick --all` each minute; schedules (`every`, `at`,
+  `on`) live in the profile. Agent jobs run in their own detached lane.
+  `jobs status`, `jobs run NAME`.
+- **Agent jobs: `pull`, `compile`, `dream`.** brainkit plans the work and
+  launches the agent CLI from `[agent] command`; the agent writes only into a
+  job folder. brainkit then verifies nothing else in the workspace changed
+  (putting back what did), checks the proposal (authored pages only, real
+  `derived_from`, no `verified`/`origin`, nothing a person verified, unchanged
+  since the plan, no rewritten history, no lost literal, no injection- or
+  credential-shaped text) and applies it under one lock with before-images,
+  rolling back when lint or `eval/cases.jsonl` got worse.
+  `brainkit proposals list|show|apply|reject|undo`. Review is `manual` by
+  default; a supersession always waits for a person.
+- **`brainkit doctor`**: a read-only environment check with the fix for each
+  finding (programs, peer, clock, Git policy, agent CLI, converters, Claude Code
+  hooks and `cleanupPeriodDays`, mapped repositories, scheduler, failing jobs,
+  disk).
+- **Targets**: `raw → wiki → target(s)`. A profile declares what the project
+  produces from its brain (`[targets.<name>]`: a repository's docs, a status
+  note, an article): where it lives, the `audience` it is for, and whether an
+  update is planned or applied. `brainkit targets` shows how far behind each one
+  is; `brainkit update [NAME] [--mode plan|apply] [--force]` runs one agent job
+  per target that is behind.
+  - `plan` writes `plan.md` and waits: `proposals apply` has an agent carry it
+    out, `proposals reject` drops it, `targets NAME --mark-current` records that
+    you did it yourself.
+  - `apply` has the agent edit a working copy (a detached worktree for a
+    repository). brainkit checks the change, its summary and its file names,
+    reading the files themselves and never a diff (inside `paths`, at most
+    `max_files`, no symbolic link, no agent or CI configuration, no credential
+    or injection-shaped text, no `forbid` term, no eight-word quotation of a
+    note above the audience, the target's own `check` command, which may change
+    nothing) and delivers exactly what it checked: one commit pushed to
+    `brainkit/<target>` with one rolling pull request
+    (`pr = true|false|"draft"`, via `gh`), or the changed files copied into
+    place with before-images (`proposals undo`).
+  - A repository update builds on a branch of the remote, never on a local
+    branch. A push that fails is a failed update: the commit is kept at
+    `refs/brainkit-kept/<target>` and no branch of the owner's is moved. A file
+    target is not overwritten when the owner changed it meanwhile, and `undo`
+    refuses once they edited what the update wrote.
+  - One plan waits per target (a newer one withdraws the older), and an update
+    that failed is not retried until the brain changes or `--force` is given.
+  - The commit is made by brainkit under the repository's own Git identity, or
+    the account in `[identity] name/email/token_env`. The token is read from the
+    named environment variable for the push and `gh` alone, never stored, and
+    kept from the agent, commit hooks, the check command and researchkit.
+    Generator signatures are left out of messages, refused in changed files, and
+    checked for on the finished commit before it is pushed.
+  - The owner's edits are kept, and the next update's agent is shown how they
+    changed what the last one wrote (`owner-edits.diff`).
+- **Linked context**: `[links.<name>]` names a folder or project that lives
+  elsewhere and stays there (`url` for a Git remote, `path` for a folder, `repo`
+  for a mapped repository). One machine follows each link (`on`, the writer by
+  default): the included files that are new or changed are captured as records
+  under the link's name, at the commit they were taken from; removed files are
+  tombstoned; credentials, keys, symbolic links and oversized files are never
+  taken. `brainkit links`, `brainkit links scan [NAME]`, a `links` job (every 15
+  minutes, on every machine, each following its own links) and a `links` step in
+  the daily round. A remote is followed from the follower's own clone under
+  `.brainkit/links/`; a follower that is not the writer delivers through its
+  inbox, so a linked folder is never synced as a folder. `history = N` keeps the
+  last N commits as one record.
+- **A private brain, public targets.**
+  - `[git] visibility = "private" | "unverified" | "public"` (default
+    `private`): the workspace is pushed only to a remote that is confirmed
+    private (a path on this machine, or a private GitHub repository, asked
+    through `gh`). A remote on a host brainkit cannot ask is refused until you
+    set `"unverified"`; the commit is kept either way.
+  - A target is public when `visibility = "public"` says so or GitHub says so
+    about its remote. A public target must have `audience = "public"`; brainkit
+    refuses to plan or update it otherwise, before any agent runs.
+  - A target's repository may live inside the workspace folder
+    (`[repos.x] path = "skill"`, relative to the workspace root). The brain's
+    Git ignores it and sync does not carry it.
+  - `brainkit targets NAME --check` holds your own copy of a target (everything
+    beyond its base branch, and the unpushed commit messages) to the rules an
+    update is held to. It reads every commit the remote does not have, the index
+    and the working tree, and exits 1 on a problem, so it can be a `pre-push`
+    hook.
+- **The machine's user.** Target updates are committed as the user of the
+  machine the job runs on: `[identity]` in that machine's
+  `~/.config/brainkit/config.toml` (it applies to every workspace there and is
+  never copied into a profile), else that machine's Git identity. A workspace's
+  own `[identity]` still wins. `brainkit doctor` shows who that is and where it
+  comes from. The token is offered only to `[identity] host` (`github.com`
+  unless set).
+- `brainkit tombstone` works on a mirror: the request is queued for the writer.
+  Capturing bytes an item already has under another label or revision, or after
+  the item moved on, files a new observation instead of being ignored. Common
+  source and configuration files (`.py`, `.toml`, `.yaml`, …) are filed inside a
+  code fence instead of waiting for a converter.
+- **A sensitivity ceiling.** `--max-sensitivity LEVEL` (and
+  `$BRAINKIT_MAX_SENSITIVITY`; the stricter wins) hides every note above
+  `public | client | internal | restricted` from a read command and from
+  `brainkit mcp` (whose index resource is not served under one). A target's
+  update agent always reads under its audience. A page filed through the gate
+  inherits the highest sensitivity among the notes it derives from, however they
+  are named and also inside one batch; it keeps its label when filed again
+  without one; and a label brainkit does not know is treated as `restricted`.
+- **Scheduled research**: `[research] topics` are standing questions re-run
+  every `[research] every`; `brainkit research add|list|run|drop` manages
+  requests, which an update agent may also make (`research.txt`). A run calls
+  researchkit in the configured mode (`fast`, `deep`, `single`, or your own
+  `[research.modes.*]`) with `--brain <workspace>`, within `max_runs` and
+  `timeout_minutes`. Requests wait for the owner unless `auto = true`.
+- **The daily round**: `brainkit refresh` runs `[refresh] steps` (pull,
+  normalize, compile, research, update) and writes `dreams/brief-<date>.md`.
+  `[refresh] mode = "plan" | "apply"` is the one switch between proposing and
+  doing; a target's `update` and an explicit `[compile] review` override it.
+  `brainkit brief` prints what is waiting for the owner, how each target stands
+  and what is open in the brain. New jobs `research`, `refresh` and `update`
+  (off by default).
+- **Agent jobs are confined by path.** With Claude Code and no `args_<job>` of
+  your own, every agent job (`pull` excepted: it needs your connector list) gets
+  tool rules that name its folders, e.g.
+  `Read(//<job>/**),Read(//<workspace>/**),Edit(//<job>/**),Bash(brainkit:*)`,
+  in place of bare tool names, which pre-approve a tool on the whole machine. An
+  agent is started without `GH_TOKEN`, `GITHUB_TOKEN` and the `[identity]`
+  token. The workspace guard now covers `.brainkit/local.toml`, and a proposal
+  may not set `sensitivity`.
+- `brainkit doctor` checks each link, and with `--deep` whether the brain's
+  remote is private. It also checks each target (mapped on this machine, a Git
+  checkout), `gh` when a target opens pull requests, the `[identity]` token
+  variable and the research command.
+- Docs: `docs/commands.md` (the full command reference) and `docs/concepts.md`
+  (the bundle, the write gate, the retrieval ladder, the agent evidence, the
+  limits) hold what the README used to carry inline.
+- `brainkit --version`.
+
+### Changed
+
+- **The README is a landing page**: what brainkit is, a quick start, one short
+  section per use (workspace, targets, research and refresh, agents), and links
+  out for depth.
+- **Git is opt-in history for a workspace**
+  (`[git] mode = "off" | "local" | "remote"`). Commits happen on the writer;
+  brainkit never adds a remote or changes its URL. `raw/`, `inbox/`,
+  `sessions/`, `state/`, `dreams/`, `.brainkit/` and the record notes are always
+  ignored.
+- **`pointer`** in a workspace names the workspace (`--workspace NAME`), so the
+  block works from any repository of the project.
+- **Grounding** counts what a derived-from note says about itself (its date,
+  people, link) as evidence, not only its body.
+- **`context` signals**: function words ("can", "use") are no longer reported as
+  coverage gaps; a brain that holds records suggests capturing the missing
+  source before suggesting public research; record hits are counted apart from
+  research runs.
+- `--brain` no longer has a hard-coded default; the bundle resolves from
+  `--brain`, the workspace, `$BRAINKIT_DIR`, then `./brain`.
+
 ## [0.4.0] - 2026-11-30
 
 ### Added

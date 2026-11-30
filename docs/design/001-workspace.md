@@ -1,6 +1,6 @@
 # 001 — brainkit becomes a project workspace
 
-Date: 2026-11-30 · Status: implemented, unreleased · Guide:
+Date: 2026-11-30 · Status: released in 0.5.0 · Guide:
 [../workspace.md](../workspace.md)
 
 ## The question

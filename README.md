@@ -18,7 +18,7 @@ write passes a gate, and every search hit cites its source. Scheduled jobs keep
 the wiki current, and the wiki keeps your targets current: a repository's docs,
 a status note, an article. No database, no service, no runtime dependencies.
 
-Status: alpha (v0.4.0). Interfaces may move; your data stays plain markdown.
+Status: alpha (v0.5.0). Interfaces may move; your data stays plain markdown.
 
 ## How it fits together
 

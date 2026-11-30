@@ -1,6 +1,6 @@
 # 003 — linked context, a private brain, and the machine's user
 
-Date: 2026-11-30 · Status: implemented, unreleased · Guide:
+Date: 2026-11-30 · Status: released in 0.5.0 · Guide:
 [../workspace.md](../workspace.md#linked-context-other-projects-and-folders) ·
 Builds on [001](001-workspace.md) and [002](002-targets.md)
 

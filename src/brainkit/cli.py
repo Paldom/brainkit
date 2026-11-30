@@ -11,7 +11,9 @@
     brainkit pointer [--write FILE]
 
 Every command takes ``--brain DIR``; it defaults to ``$BRAINKIT_DIR`` or
-``./brain``.
+``./brain``. Inside a *workspace* (a folder holding ``brainkit.toml``, found
+by walking up from the cwd, or named with ``--workspace``) the bundle is the
+workspace's own, and the workspace commands in :mod:`brainkit.wscli` apply.
 """
 
 from __future__ import annotations
@@ -25,12 +27,15 @@ import re
 import sys
 from pathlib import Path
 
+from brainkit import __version__, agentjob, workspace, wscli
 from brainkit.brain import (
     _TITLE_CHARS,
     NOTES_DIRNAME,
     SCHEMA,
+    SENSITIVITIES,
     Corpus,
     IngestReport,
+    NotWriterError,
     WriterBusyError,
     build_index,
     context,
@@ -45,6 +50,7 @@ from brainkit.brain import (
     rebuild,
     search,
     search_fused,
+    set_read_ceiling,
     verify,
     why,
     with_breadcrumbs,
@@ -108,8 +114,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--brain",
-        default=_default_brain(),
-        help="Brain directory (default: $BRAINKIT_DIR or ./brain)",
+        default=None,
+        help=(
+            "Bundle directory (default: the workspace's bundle, else "
+            "$BRAINKIT_DIR or ./brain)"
+        ),
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"brainkit {__version__}"
+    )
+    parser.add_argument(
+        "--workspace",
+        default=None,
+        help=(
+            "Workspace name or path (default: $BRAINKIT_WORKSPACE, else the "
+            "nearest brainkit.toml at or above the current directory)"
+        ),
+    )
+    parser.add_argument(
+        "--max-sensitivity",
+        choices=SENSITIVITIES,
+        default=None,
+        help=(
+            "Read as an audience: notes above this level do not exist for the "
+            "command (also $BRAINKIT_MAX_SENSITIVITY; the stricter one wins). "
+            "Read commands only."
+        ),
     )
     parser.add_argument(
         "-v",
@@ -184,6 +214,7 @@ def build_parser() -> argparse.ArgumentParser:
             "entity",
             "report",
             "source",
+            "record",
             "note",
         ],
         default=None,
@@ -253,6 +284,7 @@ def build_parser() -> argparse.ArgumentParser:
             "entity",
             "report",
             "source",
+            "record",
             "note",
         ],
         default=None,
@@ -414,6 +446,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub.add_parser("index", help="Regenerate index.md")
     sub.add_parser("list", help="List notes in the brain")
+    wscli.add_parsers(sub)
     return parser
 
 
@@ -516,7 +549,8 @@ def _vectors_command(args: argparse.Namespace, brain_dir: Path) -> int:
         if args.action in ("build", "import"):
             # Units read UNDER the lock: a concurrent ingest must not make a
             # just-validated import stale.
-            with _writer_lock(brain_dir):
+            # Vectors are a machine-local projection: a mirror may build them.
+            with _writer_lock(brain_dir, local_only=True):
                 return _vectors_write(args, brain_dir, vector_units(Corpus(brain_dir)))
         units = vector_units(Corpus(brain_dir))
         if args.action == "export":
@@ -591,10 +625,102 @@ def _fail(args: argparse.Namespace, error: Exception) -> int:
     return 1
 
 
+def _context(args: argparse.Namespace) -> tuple[Path, workspace.Workspace | None]:
+    """The bundle a command acts on, and the workspace around it (if any).
+
+    An explicit ``--brain`` wins, then ``--workspace`` / ``$BRAINKIT_WORKSPACE``,
+    then ``$BRAINKIT_DIR``, then the nearest workspace above the cwd, then
+    ``./brain`` — so everything that worked before a workspace existed still
+    resolves the same way.
+    """
+    if args.brain:
+        bundle = Path(args.brain)
+        return bundle, workspace.for_bundle(bundle)
+    ref = args.workspace or os.environ.get("BRAINKIT_WORKSPACE", "")
+    if ref:
+        ws = workspace.load(workspace.resolve_ref(ref))
+        return ws.bundle, ws
+    env = os.environ.get("BRAINKIT_DIR", "")
+    if env:
+        return Path(env), workspace.for_bundle(Path(env))
+    root = workspace.find_root(Path.cwd())
+    if root is not None:
+        ws = workspace.load(root)
+        return ws.bundle, ws
+    return Path("brain"), None
+
+
+def _ceiling(args: argparse.Namespace) -> str:
+    """The sensitivity ceiling this invocation reads under ("" for none): the
+    stricter of the flag and the environment, so an agent that was handed a
+    ceiling cannot talk its way above it."""
+    asked = [
+        level
+        for level in (
+            args.max_sensitivity,
+            os.environ.get("BRAINKIT_MAX_SENSITIVITY", ""),
+        )
+        if level
+    ]
+    unknown = [level for level in asked if level not in SENSITIVITIES]
+    if unknown:
+        raise ValueError(
+            f"bad $BRAINKIT_MAX_SENSITIVITY {unknown[0]!r}: one of "
+            f"{', '.join(SENSITIVITIES)}"
+        )
+    return min(asked, key=SENSITIVITIES.index, default="")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    brain_dir = Path(args.brain)
+    try:
+        ceiling = _ceiling(args)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2
+    if ceiling and args.command not in wscli.CEILING_MAY_RUN:
+        print(
+            f"Error: `{args.command}` is not available under a sensitivity "
+            f"ceiling ({ceiling}); only read commands are",
+            file=sys.stderr,
+        )
+        return 2
+    set_read_ceiling(ceiling)
+    try:
+        return _dispatch(args)
+    finally:
+        set_read_ceiling("")  # the ceiling belongs to this invocation
 
+
+def _dispatch(args: argparse.Namespace) -> int:
+    if not agentjob.writes_allowed() and args.command not in wscli.AGENT_MAY_RUN:
+        # A job agent reads the brain and writes its proposal; brainkit files it.
+        print(
+            f"Error: `{args.command}` is not available inside an agent job; "
+            "write your result into the job folder instead",
+            file=sys.stderr,
+        )
+        return 2
+    if args.command == "session" and args.action == "capture":
+        return wscli.run(args, None)  # a hook: needs no context, never fails
+    try:
+        brain_dir, ws = _context(args)
+    except workspace.ConfigError as e:
+        if args.command not in wscli.STANDALONE and not getattr(args, "all", False):
+            print(f"Error: {e}", file=sys.stderr)
+            return 2
+        brain_dir, ws = Path("brain"), None
+    if args.command in wscli.COMMANDS:
+        return wscli.run(args, ws)
+    try:
+        return _bundle_command(args, brain_dir, ws)
+    except NotWriterError as e:
+        return _fail(args, e)
+
+
+def _bundle_command(
+    args: argparse.Namespace, brain_dir: Path, ws: workspace.Workspace | None
+) -> int:
     if args.command == "ingest":
         project_dir = _resolve_input_path(args.project)
         try:
@@ -604,10 +730,38 @@ def main(argv: list[str] | None = None) -> int:
         except (FileNotFoundError, ValueError, WriterBusyError) as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
+        if report.queued:
+            # A mirror: the pack went to this machine's inbox.
+            print(
+                f"Queued {report.topic!r} for the writer -> {report.topic_note} "
+                "(run `brainkit sync` to send it)"
+            )
+            return 0
         _print_ingest_report(report, brain_dir, args.verbose)
         return 0
 
     if args.command == "ingest-notes":
+        if ws is not None and not ws.is_writer:
+            # The gate runs on the writer; hand the note over and report what
+            # the writer said (a queued write would be invisible to search).
+            if not args.namespace:
+                print(
+                    "Error: on a mirror, pass --namespace (e.g. --namespace gold) "
+                    "so the note keeps one identity wherever it is filed from",
+                    file=sys.stderr,
+                )
+                return 2
+            from brainkit import sync as syncing
+
+            code, output = syncing.forward_notes(
+                ws,
+                _resolve_input_path(args.path),
+                namespace=args.namespace,
+                expect_digest=args.expect_digest or "",
+                force=args.force,
+            )
+            print(output.rstrip(), file=sys.stdout if code == 0 else sys.stderr)
+            return code
         try:
             notes_report = ingest_notes(
                 _resolve_input_path(args.path),
@@ -638,7 +792,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "pointer":
-        snippet = _pointer_snippet(args.brain)
+        # In a workspace the pointer names it, so it works from any repository
+        # of the project; a bare bundle keeps its (relative) path as given.
+        snippet = (
+            wscli.pointer(ws)
+            if ws is not None and not args.brain
+            else _pointer_snippet(args.brain or _default_brain())
+        )
         if args.write:
             target = Path(args.write)
             existing = target.read_text(encoding="utf-8") if target.is_file() else ""
@@ -738,6 +898,8 @@ def main(argv: list[str] | None = None) -> int:
         for hit in hits:
             if hit.url:
                 citation = f" <{hit.url}>"
+            elif hit.kind == "record":
+                citation = f" (record: {hit.project})"
             elif hit.project:
                 citation = f" (research run: {hit.project})"
             else:

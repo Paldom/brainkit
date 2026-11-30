@@ -219,15 +219,21 @@ class TestCoverage:
 def _documented_commands() -> list[str]:
     """Every ``brainkit …`` invocation shown in a fenced block of the docs."""
     commands: list[str] = []
-    for doc in (REPO / "README.md", REPO / ".claude/skills/brainkit/SKILL.md"):
+    for doc in (
+        REPO / "README.md",
+        REPO / ".claude/skills/brainkit/SKILL.md",
+        REPO / "docs/workspace.md",
+    ):
         in_fence = False
-        for line in doc.read_text(encoding="utf-8").splitlines():
+        # A command continued with a trailing backslash is one command.
+        text = doc.read_text(encoding="utf-8").replace("\\\n", " ")
+        for line in text.splitlines():
             if line.lstrip().startswith("```"):
                 in_fence = not in_fence
                 continue
-            text = line.strip()
-            if in_fence and re.match(r"(uv run )?brainkit\b", text):
-                commands.append(text)
+            command = " ".join(line.split())
+            if in_fence and re.match(r"(uv run )?brainkit\b", command):
+                commands.append(command)
     return commands
 
 

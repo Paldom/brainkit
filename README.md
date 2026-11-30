@@ -33,7 +33,7 @@ notes, topic notes, and a generated index that agents and teammates both read.
 without a database, a SaaS, or a vector store they can't inspect. **Why:**
 knowledge you can't diff, review, grep, or delete isn't knowledge you can trust
 — so everything is plain text in Git, writes are gated, and hits cite their
-sources. Status: alpha (v0.3.0); interfaces may move, but your data stays
+sources. Status: alpha (v0.4.0); interfaces may move, but your data stays
 readable plain markdown even if they do.
 
 ```mermaid

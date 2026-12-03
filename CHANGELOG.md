@@ -10,10 +10,6 @@ and this project adheres to
 
 ## [0.5.1] - 2026-12-03
 
-### Added
-
-- An animated tour of the project in the README (`docs/demo/tutorial.gif`).
-
 ### Fixed
 
 - The grounding check accepted an invented number when its digits occurred

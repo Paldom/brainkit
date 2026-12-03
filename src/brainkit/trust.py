@@ -203,15 +203,23 @@ def _norm(text: str) -> str:
     return " ".join(folded.split())
 
 
+def _found(literal: str, haystack: str) -> bool:
+    """Substring matching, except that a number is found whole: "4500" is not
+    in "14500", nor in the microseconds of a timestamp."""
+    before = r"(?<!\d)" if literal[:1].isdigit() else ""
+    after = r"(?!\d)" if literal[-1:].isdigit() else ""
+    return re.search(before + re.escape(literal) + after, haystack) is not None
+
+
 def ungrounded(note_text: str, sources: Iterable[str]) -> list[str]:
     """Literals of ``note_text`` that occur in none of ``sources``.
 
-    Whitespace- and case-insensitive substring matching: this is LOCATOR
-    validation — "the words you quote are really there" — not entailment.
-    A paraphrase is not checked and cannot fail.
+    Whitespace- and case-insensitive substring matching, digits matched whole:
+    this is LOCATOR validation — "the words you quote are really there" — not
+    entailment. A paraphrase is not checked and cannot fail.
     """
     haystack = "\n".join(_norm(s) for s in sources)
-    return [lit for lit in literals(note_text) if _norm(lit) not in haystack]
+    return [lit for lit in literals(note_text) if not _found(_norm(lit), haystack)]
 
 
 _LOCATOR = re.compile(r"\^\[([^\]:]+\.md):L(\d+)(?:-(\d+))?\]")

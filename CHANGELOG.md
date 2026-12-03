@@ -8,6 +8,18 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-03
+
+### Added
+
+- An animated tour of the project in the README (`docs/demo/tutorial.gif`).
+
+### Fixed
+
+- The grounding check accepted an invented number when its digits occurred
+  inside a longer one in the evidence, such as a record's capture time. A number
+  is now matched whole.
+
 ## [0.5.0] - 2026-11-30
 
 A brain can now be a whole project's. A **workspace** holds many research runs,
@@ -566,7 +578,8 @@ frontmatter and regenerate the indexes.
 - Full toolchain: uv packaging, ruff, strict mypy, pytest with branch coverage,
   pre-commit, CI quality gate, and release automation.
 
-[unreleased]: https://github.com/Paldom/brainkit/compare/v0.5.0...HEAD
+[unreleased]: https://github.com/Paldom/brainkit/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/Paldom/brainkit/releases/tag/v0.5.1
 [0.5.0]: https://github.com/Paldom/brainkit/releases/tag/v0.5.0
 [0.4.0]: https://github.com/Paldom/brainkit/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Paldom/brainkit/releases/tag/v0.3.0

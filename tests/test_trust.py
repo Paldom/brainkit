@@ -128,6 +128,14 @@ class TestGrounding:
         )
         assert ungrounded("costs fell 77%", ["costs fell 42%"]) == ["77%"]
 
+    def test_a_number_is_found_whole(self) -> None:
+        # Digits inside a longer number are not the number: this once let an
+        # invented figure pass on the microseconds of a capture time.
+        stamp = "captured 2026-11-30T14:58:56.445008+00:00, 14500 rows, 0.125 s"
+        claim = "It handles 4500 writes, 500 rows, 0.12 s."
+        assert ungrounded(claim, [stamp]) == ["4500", "500", "0.12"]
+        assert ungrounded("14500 rows on 2026-11-30 in 0.125 s", [stamp]) == []
+
     def test_derived_note_lint(self, brain: Path, tmp_path: Path) -> None:
         a, b = _slug(brain, "Cache study"), _slug(brain, "Cache follow-up")
         good = _write(

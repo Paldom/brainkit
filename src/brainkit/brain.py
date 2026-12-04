@@ -2650,7 +2650,12 @@ def _ingest_note_files(
         lost = sorted(
             {
                 *(name for name in (*derives[slug], *before) if name in gone),
-                *(_ref_slug(n) for n in _as_list(was.get(FORGOTTEN_SOURCES))),
+                # (Only while still forgotten: `forget --undo` releases it.)
+                *(
+                    name
+                    for name in map(_ref_slug, _as_list(was.get(FORGOTTEN_SOURCES)))
+                    if name in gone
+                ),
             }
         )
         meta.pop(FORGOTTEN_SOURCES, None)  # brainkit's to say, never an author's
@@ -2712,10 +2717,13 @@ def _ingest_note_files(
                         continue
                 if prior is not None:
                     meta["aliases"] = _union(meta.get("aliases"), [prior.stem])
-                if note_path.is_file():
-                    # An import never makes a source less private than it is:
-                    # that is the owner's to say (`brainkit label`).
-                    kept = parse_note(note_path.read_text(encoding="utf-8")).meta.get(
+                # An import never makes a note less private than it is: that
+                # is the owner's to say (`brainkit label`). Neither the source
+                # note it merges into, nor the page it was before it had a url.
+                for earlier in (note_path, prior):
+                    if earlier is None or not earlier.is_file():
+                        continue
+                    kept = parse_note(earlier.read_text(encoding="utf-8")).meta.get(
                         "sensitivity", ""
                     )
                     if sensitivity_rank(kept) > sensitivity_rank(

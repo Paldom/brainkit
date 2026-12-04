@@ -533,7 +533,7 @@ def forward_notes(
 
 
 def on_writer(
-    ws: Workspace, argv: Sequence[str], *, run: Run = _run
+    ws: Workspace, argv: Sequence[str], *, run: Run = _run, refresh: bool = True
 ) -> tuple[int, str]:
     """Run one brainkit command on the writer, from a mirror, and bring back
     what it changed. For the few things only the writer can do and the owner
@@ -558,7 +558,7 @@ def on_writer(
     if result.returncode == 255:  # ssh's own failure, not the command's
         return 1, f"writer unreachable: {_reason(result)}; nothing was changed"
     output = result.stdout + result.stderr
-    if result.returncode == 0:
+    if result.returncode == 0 and refresh:
         output += _refresh(ws, run)
     return result.returncode, output
 

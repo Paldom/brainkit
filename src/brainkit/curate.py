@@ -244,10 +244,9 @@ def _originals(ws: Workspace, path: Path, meta: Mapping[str, str]) -> list[Path]
             for item in bronze.items(ws)
             if bronze.record_slug(item.channel, item.latest.external_id) == path.stem
         ]
-        if len(found) > 1:
-            # Two channels can tidy to one slug ("web_pages", "web-pages"):
-            # the note names its own, and a tie deletes nothing.
-            found = [item for item in found if item.channel == channel]
+        # Two channels can tidy to one slug ("web_pages", "web-pages"): only
+        # the item in the note's own channel, and a tie deletes nothing.
+        found = [item for item in found if item.channel == channel]
         return [found[0].directory] if len(found) == 1 else []
     if kind == "record" and path.stem != bronze.record_slug(channel, name):
         return []
@@ -333,6 +332,8 @@ def label(ws: Workspace, ref: str, level: str) -> str:
             env = item.latest
             if bronze.record_slug(env.channel, env.external_id) != slug:
                 continue
+            if env.channel != meta.get("channel", env.channel):
+                continue  # another channel's item that tidies to the same id
             if env.sensitivity == level:
                 return f"{slug} is already {level}"
             bronze.capture(
@@ -374,7 +375,13 @@ def label(ws: Workspace, ref: str, level: str) -> str:
                 for source in map(_ref_slug, _read_list(meta.get("derived_from", "")))
                 if source in forgotten(ws.bundle)
             ),
-            *map(_ref_slug, _read_list(meta.get(FORGOTTEN_SOURCES, ""))),
+            *(
+                source
+                for source in map(
+                    _ref_slug, _read_list(meta.get(FORGOTTEN_SOURCES, ""))
+                )
+                if source in forgotten(ws.bundle)
+            ),
         }
     )
     if lost and sensitivity_rank(meta.get("sensitivity")) > SENSITIVITIES.index(level):

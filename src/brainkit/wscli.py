@@ -620,13 +620,15 @@ def _forget(args: argparse.Namespace, ws: Workspace) -> int:
                     'remote peer ([sync] peer = "host:path")'
                 )
                 return 1
-            code, output = sync.on_writer(ws, ["forget", "--purge", "--yes", *waiting])
+            code, output = sync.on_writer(
+                ws, ["forget", "--purge", "--yes", *waiting], refresh=False
+            )
             (_say if code == 0 else _warn)(output.rstrip())
             if code == 0:
-                # This machine's own transcripts, once the writer has purged:
-                # nobody else may delete them. (A copy already sent again is
-                # removed by the writer's own sweep.)
+                # This machine's own transcripts, once the writer has purged
+                # and BEFORE the sync that follows, which would send them back.
                 curate.forget_sessions_here(ws, waiting)
+                sync.sync(ws)
             return code
         for line in curate.purge(ws, waiting):
             _say(line)

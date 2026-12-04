@@ -2496,7 +2496,8 @@ def _ingest_note_files(
         for old, now in _alias_map(
             {(n.meta.get("slug") or p.stem): (p, n) for p, n in everything}
         ).items()
-        if now in gone
+        # (An id that is forgotten in its own right keeps its own name.)
+        if now in gone and old not in gone
     }
     gone |= set(former)
     undone = released(brain_dir)

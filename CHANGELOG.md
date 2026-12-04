@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-04
+
 brainkit is now meant to be used without typing its commands: an agent runs
 them, a folder takes files, and a project's sessions find its brain by
 themselves. It works with or without researchkit.
@@ -661,7 +663,8 @@ frontmatter and regenerate the indexes.
 - Full toolchain: uv packaging, ruff, strict mypy, pytest with branch coverage,
   pre-commit, CI quality gate, and release automation.
 
-[unreleased]: https://github.com/Paldom/brainkit/compare/v0.5.1...HEAD
+[unreleased]: https://github.com/Paldom/brainkit/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Paldom/brainkit/releases/tag/v0.6.0
 [0.5.1]: https://github.com/Paldom/brainkit/releases/tag/v0.5.1
 [0.5.0]: https://github.com/Paldom/brainkit/releases/tag/v0.5.0
 [0.4.0]: https://github.com/Paldom/brainkit/releases/tag/v0.4.0

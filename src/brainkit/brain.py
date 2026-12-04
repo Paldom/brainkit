@@ -2723,6 +2723,9 @@ def _ingest_note_files(
                         continue
                 if prior is not None:
                     meta["aliases"] = _union(meta.get("aliases"), [prior.stem])
+                # (Which forgotten notes a page was built from is brainkit's
+                # to record, never an import's to claim.)
+                meta.pop(FORGOTTEN_SOURCES, None)
                 # An import never makes a note less private than it is: that
                 # is the owner's to say (`brainkit label`). Neither the source
                 # note it merges into, nor the page it was before it had a url.
@@ -2975,6 +2978,10 @@ def released(brain_dir: Path) -> frozenset[str]:
     """Ids the owner forgot and then explicitly brought back (the latest word
     on them is an undo). Not the same as "not forgotten": a copy of the bundle
     with no list at all has released nothing."""
+    # Only for the bundle a workspace calls its own: a bare bundle that merely
+    # sits somewhere below a workspace has no say in what that owner undid.
+    if _owning_workspace(brain_dir) is None:
+        return frozenset()
     return frozenset(
         slug for slug, gone in _forgotten_rows(brain_dir).items() if not gone
     )

@@ -630,7 +630,7 @@ def _forget(args: argparse.Namespace, ws: Workspace) -> int:
                 curate.forget_sessions_here(ws, waiting)
                 try:
                     told = sync.sync(ws)
-                except sync.SyncError as e:
+                except (sync.SyncError, OSError) as e:
                     _warn(f"purged on {ws.writer}; this copy is not refreshed yet: {e}")
                 else:
                     if told.skipped:

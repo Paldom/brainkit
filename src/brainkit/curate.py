@@ -42,6 +42,7 @@ from brainkit.brain import (
     in_job_window,
     raise_derived,
     refresh_projections,
+    released,
     sensitivity_rank,
 )
 from brainkit.workspace import Workspace
@@ -359,6 +360,8 @@ def label(ws: Workspace, ref: str, level: str) -> str:
         raise CurateError(f"{slug}: its original is not in raw/, so it keeps its label")
     gone = forgotten(ws.bundle)
     remembered = list(map(_ref_slug, _read_list(meta.get(FORGOTTEN_SOURCES, ""))))
+    undone = released(ws.bundle)
+    back = [s for s in remembered if s in undone and s in files]
     below = [
         source
         # (A remembered source that is back, not forgotten and on file, is an
@@ -369,6 +372,7 @@ def label(ws: Workspace, ref: str, level: str) -> str:
         )
         if source in files
         and source not in gone
+        and (source not in remembered or source in back)
         and sensitivity_rank(
             parse_note(files[source].read_text(encoding="utf-8")).meta.get(
                 "sensitivity"
@@ -384,7 +388,7 @@ def label(ws: Workspace, ref: str, level: str) -> str:
                 if source in gone
             ),
             # Remembered and still forgotten, or deleted: nothing can vouch.
-            *(s for s in remembered if s in gone or s not in files),
+            *(s for s in remembered if s not in back),
         }
     )
     if lost and sensitivity_rank(meta.get("sensitivity")) > SENSITIVITIES.index(level):

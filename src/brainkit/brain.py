@@ -2487,6 +2487,7 @@ def _ingest_note_files(
     owner = _owning_workspace(brain_dir)
     intake = owner.text("intake", "sensitivity") if owner is not None else ""
     gone = forgotten(brain_dir)
+    undone = released(brain_dir)
     elsewhere = {
         (note.meta.get("slug") or path.stem): path
         for path, note in everything
@@ -2498,6 +2499,7 @@ def _ingest_note_files(
         )
         for path, note in everything
     }
+    on_file = frozenset(restricted)  # before this batch adds to it
     path_of: dict[str, Path] = {}  # slug -> where that import lives now
     for directory in import_dirs:
         if not directory.is_dir():
@@ -2648,11 +2650,11 @@ def _ingest_note_files(
         # And it is remembered on the page, FORGOTTEN_SOURCES, because the
         # next rewrite will not list that source at all.)
         remembered = [_ref_slug(n) for n in _as_list(was.get(FORGOTTEN_SOURCES))]
-        # A remembered source is released only when it is back for good: not
-        # forgotten, and its note on file. Then it is an ordinary source again
-        # and its own label applies. Deleted, or not known here (a bare copy
-        # of the bundle has no list), it stays remembered.
-        back = [n for n in remembered if n not in gone and n in restricted]
+        # A remembered source is released only when it is back for good: the
+        # owner undid the forgetting, and its note is on file. Then it is an
+        # ordinary source again and its own label applies. Deleted, or not
+        # known here (a bare copy of the bundle has no list), it stays.
+        back = [n for n in remembered if n in undone and n in on_file]
         derives[slug] += [n for n in back if n not in derives[slug]]
         if back:
             meta["derived_from"] = derives[slug]
@@ -2914,12 +2916,15 @@ def raise_derived(brain_dir: Path) -> list[str]:
         )
         for path, note in notes
     }
+    # (What a page was built from includes the sources it only remembers.)
     derives = {
         (note.meta.get("slug") or path.stem): [
-            _ref_slug(name) for name in _read_list(note.meta.get("derived_from", ""))
+            _ref_slug(name)
+            for field in ("derived_from", FORGOTTEN_SOURCES)
+            for name in _read_list(note.meta.get(field, ""))
         ]
         for path, note in notes
-        if note.meta.get("derived_from")
+        if note.meta.get("derived_from") or note.meta.get(FORGOTTEN_SOURCES)
     }
     raised: dict[str, int] = {}
     for _ in derives:  # a chain settles in at most that many passes
@@ -2966,6 +2971,15 @@ FORGOTTEN_FILENAME = "forgotten.json"
 FORGOTTEN_SOURCES = "forgotten_sources"
 
 
+def released(brain_dir: Path) -> frozenset[str]:
+    """Ids the owner forgot and then explicitly brought back (the latest word
+    on them is an undo). Not the same as "not forgotten": a copy of the bundle
+    with no list at all has released nothing."""
+    return frozenset(
+        slug for slug, gone in _forgotten_rows(brain_dir).items() if not gone
+    )
+
+
 def forgotten(brain_dir: Path) -> frozenset[str]:
     """Ids of the notes the owner asked this workspace to forget.
 
@@ -2975,11 +2989,16 @@ def forgotten(brain_dir: Path) -> frozenset[str]:
     has the list, whether or not its bytes were purged yet. A bare bundle
     forgets nothing.
     """
+    return frozenset(slug for slug, gone in _forgotten_rows(brain_dir).items() if gone)
+
+
+def _forgotten_rows(brain_dir: Path) -> dict[str, bool]:
+    """Every id a machine's list names -> whether the latest word forgets it."""
     from brainkit import workspace
 
     root = workspace.find_root(brain_dir.resolve().parent)
     if root is None:
-        return frozenset()
+        return {}
     latest: dict[str, tuple[str, bool]] = {}
     for path in sorted(root.glob(f"{workspace.STATE_DIRNAME}/*/{FORGOTTEN_FILENAME}")):
         try:
@@ -2992,7 +3011,7 @@ def forgotten(brain_dir: Path) -> frozenset[str]:
             said = (str(row.get("at") or ""), row.get("forgotten") is not False)
             if slug not in latest or said[0] >= latest[slug][0]:
                 latest[slug] = said
-    return frozenset(slug for slug, (_at, gone) in latest.items() if gone)
+    return {slug: gone for slug, (_at, gone) in latest.items()}
 
 
 def _within_ceiling(note: Note) -> bool:

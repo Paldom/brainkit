@@ -8,6 +8,16 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- **A forgotten note's former ids are forgotten with it.** A page that still
+  cited a renamed note by an old id was held back only while it was being
+  imported, and only until the note was purged; `label` could open it up.
+  `forget` now records the note's former ids too (and `--undo` brings them
+  back), so every check sees them, before and after a purge.
+- An import by address that is built from a forgotten note gets the same
+  treatment as any other page: it keeps the label it had, or gets the strictest.
+
 ## [0.6.0] - 2026-12-04
 
 brainkit is now meant to be used without typing its commands: an agent runs

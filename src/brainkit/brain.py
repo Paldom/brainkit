@@ -2496,8 +2496,7 @@ def _ingest_note_files(
         for old, now in _alias_map(
             {(n.meta.get("slug") or p.stem): (p, n) for p, n in everything}
         ).items()
-        # (An id that is forgotten in its own right keeps its own name.)
-        if now in gone and old not in gone
+        if now in gone
     }
     gone |= set(former)
     undone = released(brain_dir)
@@ -2758,9 +2757,33 @@ def _ingest_note_files(
                         # is forgotten now.)
                         if field == FORGOTTEN_SOURCES or _ref_slug(name) in gone
                     }
+                    # ... and what this import itself says it is built from.
+                    | {
+                        former.get(_ref_slug(name), _ref_slug(name))
+                        for name in _as_list(meta.get("derived_from"))
+                        if _ref_slug(name) in gone
+                    }
                 )
                 if recorded:
                     meta[FORGOTTEN_SOURCES] = recorded
+                    # As for any page built from a forgotten note: it keeps the
+                    # label it had (applied just below), or gets the strictest.
+                    held = max(
+                        (
+                            sensitivity_rank(
+                                _typed_meta(earlier.read_text(encoding="utf-8")).get(
+                                    "sensitivity"
+                                )
+                            )
+                            for earlier in (note_path, prior)
+                            if earlier is not None and earlier.is_file()
+                        ),
+                        default=-1,
+                    )
+                    floor = min(held, len(SENSITIVITIES) - 1)
+                    floor = floor if floor >= 0 else len(SENSITIVITIES) - 1
+                    if sensitivity_rank(meta.get("sensitivity")) < floor:
+                        meta["sensitivity"] = SENSITIVITIES[floor]
                 # An import never makes a note less private than it is: that
                 # is the owner's to say (`brainkit label`). Neither the source
                 # note it merges into, nor the page it was before it had a url.

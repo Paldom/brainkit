@@ -136,15 +136,37 @@ def forget(
     rows = _own(ws)
     gone = forgotten(ws.bundle)
     changed: list[str] = []
+    touched = False
     for ref in refs:
         for slug in _family(resolve(ws, ref, files), files):
-            if (slug in gone) != undo:
-                continue
-            rows[slug] = {"at": _now(), "forgotten": not undo, "reason": reason}
-            changed.append(slug)
-    if changed:
+            if (slug in gone) == undo:
+                rows[slug] = {"at": _now(), "forgotten": not undo, "reason": reason}
+                changed.append(slug)
+            # Its former ids go with it (and come back with it): a page may
+            # still cite it by one, and after a purge nothing else would say
+            # that id was this note. Never an id another note has now. (Also
+            # for a note forgotten before former ids were recorded.)
+            for old in _former_ids(files, slug):
+                if (old in gone) == undo:
+                    rows[old] = {
+                        "at": _now(),
+                        "forgotten": not undo,
+                        "reason": f"a former id of {slug}",
+                    }
+                    touched = True
+    if changed or touched:
         _save(ws, rows)
     return changed
+
+
+def _former_ids(files: Mapping[str, Path], slug: str) -> list[str]:
+    """The ids a note used to have, except any that another note has now."""
+    meta = parse_note(files[slug].read_text(encoding="utf-8")).meta
+    return [
+        old
+        for old in map(_ref_slug, _read_list(meta.get("aliases", "")))
+        if old and old not in files
+    ]
 
 
 def waiting(ws: Workspace) -> list[str]:
@@ -293,6 +315,18 @@ def purge(ws: Workspace, only: Sequence[str] = ()) -> list[str]:
                 continue
             path = files[slug]
             meta = parse_note(path.read_text(encoding="utf-8")).meta
+            # Before the file goes: its former ids stay forgotten after it.
+            late = {
+                old: {
+                    "at": _now(),
+                    "forgotten": True,
+                    "reason": f"a former id of {slug}",
+                }
+                for old in _former_ids(files, slug)
+                if old not in forgotten(ws.bundle)
+            }
+            if late:
+                _save(ws, {**_own(ws), **late})
             for original in _originals(ws, path, meta):
                 _remove_tree(original) if original.is_dir() else original.unlink()
             path.unlink()

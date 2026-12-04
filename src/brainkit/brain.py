@@ -2489,13 +2489,16 @@ def _ingest_note_files(
     gone = forgotten(brain_dir)
     # A forgotten note is also forgotten under the ids it used to have: a page
     # may still cite it by one of those.
-    gone |= {
-        old
+    # (Recorded under the note's CURRENT id, `former`, which is the one an
+    # undo names.)
+    former = {
+        old: now
         for old, now in _alias_map(
             {(n.meta.get("slug") or p.stem): (p, n) for p, n in everything}
         ).items()
         if now in gone
     }
+    gone |= set(former)
     undone = released(brain_dir)
     elsewhere = {
         (note.meta.get("slug") or path.stem): path
@@ -2669,7 +2672,11 @@ def _ingest_note_files(
             meta["derived_from"] = derives[slug]
         lost = sorted(
             {
-                *(name for name in (*derives[slug], *before) if name in gone),
+                *(
+                    former.get(name, name)
+                    for name in (*derives[slug], *before)
+                    if name in gone
+                ),
                 *(name for name in remembered if name not in back),
             }
         )
@@ -2739,7 +2746,7 @@ def _ingest_note_files(
                 # source note it merges into, goes with it.
                 recorded = sorted(
                     {
-                        _ref_slug(name)
+                        former.get(_ref_slug(name), _ref_slug(name))
                         for earlier in (note_path, prior)
                         if earlier is not None and earlier.is_file()
                         for field in (FORGOTTEN_SOURCES, "derived_from")

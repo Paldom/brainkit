@@ -616,6 +616,8 @@ class TestForget:
         ingest_notes(page, ws.bundle, namespace="gold")
         (filed,) = notes_in(ws.bundle / "notes" / "subjects")
         assert 'sensitivity: "restricted"' in filed.read_text("utf-8")
+        # (Under the note's current id, the one an undo names.)
+        assert 'forgotten_sources: ["january"' in filed.read_text("utf-8")
         with pytest.raises(curate.CurateError, match="which you asked to forget"):
             curate.label(ws, filed.stem, "public")
         # ... and so is one filed by its address.

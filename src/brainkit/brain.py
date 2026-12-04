@@ -2501,6 +2501,12 @@ def _ingest_note_files(
         ).items()
         if now in gone
     }
+    # (After a purge no note on file says whose id it was: the list does.)
+    former |= {
+        old: now
+        for old, (lost, now) in _forgotten_rows(brain_dir).items()
+        if lost and now and old not in here
+    }
     gone |= set(former)
     undone = released(brain_dir)
     elsewhere = {
@@ -3080,15 +3086,15 @@ def hidden(brain_dir: Path) -> frozenset[str]:
     )
 
 
-def _forgotten_rows(brain_dir: Path) -> dict[str, tuple[bool, bool]]:
+def _forgotten_rows(brain_dir: Path) -> dict[str, tuple[bool, str]]:
     """Every id a machine's list names -> (whether the latest word forgets it,
-    whether it is named only as a former id of a forgotten note)."""
+    the forgotten note it is only a former id of, if any)."""
     from brainkit import workspace
 
     root = workspace.find_root(brain_dir.resolve().parent)
     if root is None:
         return {}
-    latest: dict[str, tuple[str, bool, bool]] = {}
+    latest: dict[str, tuple[str, bool, str]] = {}
     for path in sorted(root.glob(f"{workspace.STATE_DIRNAME}/*/{FORGOTTEN_FILENAME}")):
         try:
             rows = json.loads(path.read_text(encoding="utf-8"))
@@ -3100,7 +3106,7 @@ def _forgotten_rows(brain_dir: Path) -> dict[str, tuple[bool, bool]]:
             said = (
                 str(row.get("at") or ""),
                 row.get("forgotten") is not False,
-                bool(row.get("former_of")),
+                str(row.get("former_of") or ""),
             )
             if slug not in latest or said[0] >= latest[slug][0]:
                 latest[slug] = said

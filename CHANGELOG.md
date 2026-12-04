@@ -14,6 +14,7 @@ themselves. It works with or without researchkit.
 
 ### Added
 
+- An animated tour of the project in the README (`docs/demo/tutorial.gif`).
 - **`brainkit setup`**: one step gives a project a brain. It creates the
   workspace beside the code (`~/brains/<name>`), links the repository to it on
   this machine, creates a `drop/` folder and installs the timer. New material in

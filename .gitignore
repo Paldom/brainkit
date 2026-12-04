@@ -225,6 +225,7 @@ brain/
 
 # local scratch (never committed)
 .local/
+docs/demo/*.mp4
 
 # macOS Finder metadata (recreated constantly; never meaningful in a diff)
 .DS_Store

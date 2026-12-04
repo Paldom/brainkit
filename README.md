@@ -31,6 +31,8 @@ digs; brainkit grows every run into one portable, cited brain your agents query
 forever. Or package a one-shot skill instead with
 [skillskit](https://github.com/Paldom/skillskit).
 
+![An animated tour, a little over a minute: scattered project knowledge becomes one cited wiki in Git; files dropped into a folder are kept as they were, every note names its source, a question returns its citation, a sensitivity ceiling keeps private notes out of public work, targets such as docs are updated by plan or pull request, a daily round keeps it current, and you start by telling your agent to set up a brain](docs/demo/tutorial.gif)
+
 ## Quick start
 
 ```bash

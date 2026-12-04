@@ -2726,6 +2726,22 @@ def _ingest_note_files(
                 # (Which forgotten notes a page was built from is brainkit's
                 # to record, never an import's to claim.)
                 meta.pop(FORGOTTEN_SOURCES, None)
+                # What brainkit recorded on the page this was, and on the
+                # source note it merges into, goes with it.
+                recorded = sorted(
+                    {
+                        _ref_slug(name)
+                        for earlier in (note_path, prior)
+                        if earlier is not None and earlier.is_file()
+                        for name in _as_list(
+                            _typed_meta(earlier.read_text(encoding="utf-8")).get(
+                                FORGOTTEN_SOURCES
+                            )
+                        )
+                    }
+                )
+                if recorded:
+                    meta[FORGOTTEN_SOURCES] = recorded
                 # An import never makes a note less private than it is: that
                 # is the owner's to say (`brainkit label`). Neither the source
                 # note it merges into, nor the page it was before it had a url.

@@ -2,13 +2,14 @@
 name: brainkit
 description:
   Build, query and maintain a portable markdown brain of cited research and
-  project context (researchkit runs, captured meetings, threads and documents,
-  agent-written syntheses). Use when the user asks to remember or ingest
-  research, build a knowledge base, second brain or project wiki, capture a
-  transcript or document, search prior research or project history, answer from
-  collected sources with citations, verify a quotation, record a decision, or
-  continue a session from another machine. Notes are Git-native markdown; every
-  answer cites the source it came from.
+  project context (research runs, captured meetings, threads, documents and web
+  pages, agent sessions, agent-written syntheses). Use when the user asks to set
+  up a brain for a project, remember, save or forget something, research a
+  topic, build a knowledge base, second brain or project wiki, search prior
+  research or project history, answer from collected sources with citations,
+  verify a quotation, record a decision, approve drafted updates, change how
+  private a note is, or continue a session from another machine. Notes are
+  Git-native markdown; every answer cites the source it came from.
 ---
 
 # brainkit
@@ -21,8 +22,71 @@ exactly like source code. The brain is `$BRAINKIT_DIR` or `./brain`; pass
 
 A brain may sit inside a **workspace** (a folder holding `brainkit.toml`): one
 project's research, captured context and sessions. Commands find the workspace
-by walking up from the current directory, or take `--workspace NAME`. See
-[Workspaces](#workspaces).
+by walking up from the current directory, from a repository linked to it, or
+take `--workspace NAME`. See [Workspaces](#workspaces).
+
+## What the owner says, and what you do
+
+The owner does not type brainkit commands: you do. In a linked project the
+session starts with a pointer that names the workspace and lists what is
+waiting.
+
+| The owner says                           | You do                                                                                                                                                                                               |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| "Set up a brain for this project"        | `brainkit setup` in the repository (see [Setting up](#setting-up)). Tell them where the `drop/` folder is.                                                                                           |
+| A question about the project             | [Answer from the brain](#answering-from-the-brain), with citations. Nothing found: say so.                                                                                                           |
+| "Remember this" (text, a file, a folder) | `brainkit capture <path>`; pasted text: `brainkit capture --stdin --name "<short-title>.md" --channel chat`. Say what was kept and its id.                                                           |
+| "Remember this page" (a link)            | Fetch the page yourself, save its text to a file, then `brainkit capture page.md --channel web --id "<url>" --url "<url>" --occurred <today>`. brainkit never fetches.                               |
+| "Research X"                             | `brainkit research run "X"`. Exit code 3 means no research tool is installed: [research it yourself](#research-without-researchkit).                                                                 |
+| "Apply them" / "show me the updates"     | `brainkit proposals show <id>`, then `brainkit proposals apply <id>` for each one the owner approved. Never before they say so.                                                                      |
+| "Forget X"                               | Find the note (`search`), confirm which one, `brainkit forget <id>`: hidden everywhere at once. `brainkit forget --purge <id>` lists what would be deleted for good; add `--yes` only on their word. |
+| "Make X public / internal / private"     | `brainkit label <id> public\|client\|internal\|restricted`. A page cannot go below the notes it was built from: relabel those first, and say which.                                                  |
+| "What is waiting?"                       | `brainkit brief`.                                                                                                                                                                                    |
+| A file brainkit kept but cannot read     | Offer to describe or transcribe it: read the original, write the text, and capture it under the same channel as `<its id>.description.md` (for example `--channel drop --id "<id>.description.md"`). |
+
+**Everything new is private** (`restricted`) in a workspace made by `setup`,
+until the owner relabels it. Do not relabel on your own, and do not pass
+`--sensitivity` lower than the workspace's default unless the owner said how
+private the thing is.
+
+**No brain linked to this folder?** Say so, and offer to set one up or to link
+this repository to an existing workspace (`brainkit workspaces` lists them;
+`brainkit setup <name>` in the repository links it). Do not create one unasked.
+
+### Setting up
+
+```bash
+brainkit setup                      # in the project's repository: name = the folder's
+brainkit setup acme --repo ~/git/api --repo ~/git/web
+brainkit setup acme --join mini.tailnet.ts.net:brains/acme   # a second machine
+```
+
+It creates the workspace beside the code (`~/brains/<name>`, never inside a
+repository), links the repository, creates `drop/`, and installs the background
+timer. It is safe to run again. **Before the first setup of a project, ask
+whether its brain already exists on another of the owner's machines**: if it
+does, join it (`--join`), because two separate setups make two separate brains
+that nothing merges. When `setup` refuses, it says what it needs from the owner:
+relay that, do not work around it. Ask before adding `--pointer`: it writes the
+pointer into the repository's `AGENTS.md` (for agents without the plugin), which
+is a committed file and names the workspace. When it refuses because the
+repository belongs to a workspace that is not on this machine, ask the owner for
+the machine and folder that hold it, and use `--join`.
+
+### Research without researchkit
+
+brainkit works without a research tool. When `research run` exits with code 3:
+
+1. Search the web yourself. Prefer primary sources.
+2. Capture each page you rely on, as for "remember this page" (one capture per
+   page, `--channel web`, the page's address as `--id` and `--url`).
+3. Write a short summary whose every claim names the page it comes from, and
+   capture it:
+   `brainkit capture summary.md --channel research-notes --id "<topic> <today>"`.
+   On the machine that writes the brain you may file it as a page instead:
+   `derived_from` the captured pages' ids, then
+   `brainkit ingest-notes <id>.md --namespace gold`.
+4. Tell the owner what you found and what you could not confirm.
 
 ## When to consult it — before you answer, not after
 
@@ -174,6 +238,8 @@ edit it; propose a change to the owner instead.
 ```bash
 brainkit capture notes.vtt --channel meeting --occurred 2026-11-04   # keep an original, file a record
 brainkit capture --stdin --name t.json --channel slack --id C1/1730.01 < t.json
+brainkit capture ~/exports/notion                                    # a whole folder
+brainkit drop                      # take what is in the workspace's drop/ folder now
 brainkit ingest-notes ledger-database.md --namespace gold --expect-digest <sha>
 brainkit proposals list            # what agent jobs proposed, waiting for review
 brainkit session list              # captured agent sessions
@@ -197,7 +263,17 @@ brainkit doctor                    # what this machine is missing
 - **Inside an agent job** (`pull`, `compile`, `dream`, `update`) you may only
   read the brain; write what the job's `prompt.md` asks for, where it says.
 - **Never apply a proposal on your own.** `proposals apply` is the owner's
-  decision unless they ask you to do it.
+  decision unless they ask you to do it. On a machine that does not write the
+  brain, `proposals apply`, `label` and `forget --purge --yes` are carried out
+  on the writer over ssh; when it cannot be reached, say so.
+- **The drop folder is the owner's.** Files in `<workspace>/drop/` are filed by
+  a background job within minutes (`brainkit drop` does it now) and stay where
+  they are. A subfolder named `public`, `client`, `internal` or `restricted`
+  labels what is put in it. Do not write files there yourself.
+- **Finished agent sessions are records too** where the workspace turned that on
+  (channel `sessions`, always `restricted`): "what did we decide on Tuesday" is
+  a search. They are what was said, not what is true: prefer the record or
+  source a session was about.
 
 ## Targets: keeping the project's outputs current
 
@@ -258,5 +334,8 @@ brainkit search "pack contract" --kind record
 
 ## Other agents
 
-`brainkit mcp` serves the same read-only tools (`context`, `search`,
-`read_note`, `verify`, `lint`, `fetch`) over MCP stdio.
+`brainkit mcp` serves the same tools (`context`, `search`, `read_note`,
+`verify`, `lint`, `fetch`) over MCP stdio, plus `capture` in a workspace: it
+keeps a text the owner asked to remember as a private record, and nothing else
+(no paths, no edits; not offered under `--max-sensitivity`). For an app with no
+shell: `brainkit --workspace <name> mcp`.

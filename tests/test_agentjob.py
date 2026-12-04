@@ -8,10 +8,18 @@ from pathlib import Path
 
 import pytest
 
-from brainkit import agentjob, bronze, parse_note
+from brainkit import agentjob, bronze, curate, parse_note
 from brainkit import workspace as wsp
 from brainkit.agentjob import JobError
-from brainkit.brain import ingest_notes, search
+from brainkit.brain import (
+    WriterBusyError,
+    in_job_window,
+    ingest_notes,
+    job_window,
+    outside_job,
+    search,
+)
+from brainkit.cli import main
 from brainkit.workspace import Workspace
 
 Agent = Callable[[Path], None]
@@ -596,6 +604,84 @@ class TestGuard:
         assert f"notes/records/{records[0]}.md (NOT restored" in problems
         assert ".claude (NOT restored" in problems
         assert not (run.directory / "guard").exists()
+
+    def test_a_job_waits_for_a_write_in_progress_then_gives_up_for_the_round(
+        self, ws: Workspace, records: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("brainkit.brain.WINDOW_WAIT_SECONDS", 0.3)
+        with outside_job(ws.bundle) as free:  # a capture is being stored
+            assert free
+            run = agentjob.run(ws, "compile", spawn=_spawn(_writes()))
+        assert run.status == "failed" and "being written" in run.message
+        assert agentjob.load(ws, run.id).status == "failed"  # no orphan folder
+        assert agentjob.run(ws, "compile", spawn=_spawn(_writes())).status != "failed"
+
+    def test_what_is_captured_while_an_agent_runs_waits_and_is_not_undone(
+        self,
+        ws: Workspace,
+        records: tuple[str, str],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        seen: dict[str, object] = {}
+        monkeypatch.setattr("brainkit.brain.WINDOW_WAIT_SECONDS", 0.0)
+
+        def meanwhile(cwd: Path) -> None:
+            # The owner drops a file and remembers a note while compile runs.
+            assert in_job_window(ws.bundle)
+            _capture(ws, "late", "The cut-over is on the 15th.")
+            seen["admitted"] = bronze.admit(ws).admitted
+            seen["normalize"] = bronze.normalize(ws).pending
+            seen["stone"] = bronze.request_tombstone(ws, "meeting", "kickoff", "x")
+            page = tmp_path / "p.md"
+            page.write_text('---\ntitle: "P"\nurl: https://p.test\n---\n\nText.\n')
+            with pytest.raises(WriterBusyError, match="an agent job is running"):
+                ingest_notes(page, ws.bundle)
+            with (
+                pytest.raises(WriterBusyError, match="another agent job is running"),
+                job_window(ws.bundle),
+            ):
+                pass  # pragma: no cover
+            # Nor a relabel, a purge, a second job, or an index rebuild.
+            with pytest.raises(curate.CurateError, match="an agent job is running"):
+                curate.label(ws, records[0], "public")
+            with pytest.raises(curate.CurateError, match="an agent job is running"):
+                curate.purge(ws)
+            with pytest.raises(JobError, match="another agent job is running"):
+                agentjob.run(ws, "compile", spawn=_spawn(_writes()))
+            assert main(["--workspace", str(ws.root), "forget", records[1]]) == 0
+            assert (
+                main(["--workspace", str(ws.root), "forget", records[1], "--undo"]) == 0
+            )
+            _writes()(cwd)
+
+        run = agentjob.run(ws, "compile", spawn=_spawn(meanwhile))
+        assert run.message != "the agent changed files outside its job folder"
+        assert not in_job_window(ws.bundle)
+        assert seen["admitted"] == [] and seen["stone"] is True
+        assert seen["normalize"] == [
+            "an agent job is running: filing waits until it ends"
+        ]
+        assert len(bronze.items(ws)) == 2  # nothing reached raw/ in the window
+        assert len(bronze.admit(ws).admitted) == 2
+        bronze.normalize(ws)
+        assert search(ws.bundle, "cut-over")
+
+    def test_gone_and_then_seen_again_while_an_agent_runs_is_back(
+        self, ws: Workspace, records: tuple[str, str]
+    ) -> None:
+        def meanwhile(cwd: Path) -> None:
+            bronze.request_tombstone(ws, "meeting", "kickoff", "deleted")
+            _capture(
+                ws, "kickoff", "The ledger uses Postgres 17.", sensitivity="client"
+            )
+            _writes()(cwd)
+
+        agentjob.run(ws, "compile", spawn=_spawn(meanwhile))
+        bronze.admit(ws)
+        (item,) = [i for i in bronze.items(ws) if i.latest.external_id == "kickoff"]
+        assert item.tombstone is None and len(item.revisions) == 2
+        assert not in_job_window(ws.root / "no-such-bundle")
 
     def test_a_failing_agent_is_reported(
         self, ws: Workspace, records: tuple[str, str]

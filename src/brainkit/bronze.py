@@ -33,6 +33,7 @@ is tombstoned only when the owner says so (:func:`tombstone`).
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import hashlib
 import html.parser
@@ -48,14 +49,20 @@ from dataclasses import dataclass, field
 from email import message_from_bytes, policy
 from pathlib import Path
 
+from brainkit import sessions
 from brainkit.brain import (
     NOTES_DIRNAME,
     RECORDS_DIRNAME,
     SENSITIVITIES,
     _frontmatter,
+    _safe_slug,
     _typed_meta,
+    build_index,
+    forgotten,
+    in_job_window,
     ingest_notes,
     ingest_research_project,
+    outside_job,
 )
 from brainkit.workspace import INBOX_DIRNAME, Workspace
 
@@ -188,7 +195,9 @@ def record_slug(channel: str, external_id: str) -> str:
     Records are rebuilt from ``raw/``; a slug taken from the title would move
     when the title did and break every ``derived_from`` that names it.
     """
-    return f"{channel[:10]}-{item_key(external_id)}"
+    # As the note gate will write it (it tidies a slug: "web_pages" becomes
+    # "web-pages"), so that the id asked for is the id on file.
+    return _safe_slug(f"{channel[:10]}-{item_key(external_id)}")
 
 
 def _text(value: object) -> str:
@@ -336,6 +345,12 @@ def _revisions(directory: Path) -> list[Envelope]:
     return [envelope for *_key, envelope in sorted(found, key=lambda row: row[:3])]
 
 
+# The drop folder's channel, and how it describes what it takes (see
+# :mod:`brainkit.drop`).
+DROP_CHANNEL = "drop"
+DROPPED = "dropped into the workspace"
+
+
 def _store(ws: Workspace, payload: bytes, envelope: Envelope) -> tuple[Envelope, bool]:
     """Put one observation of an item into ``raw/`` (writer).
 
@@ -346,6 +361,12 @@ def _store(ws: Workspace, payload: bytes, envelope: Envelope) -> tuple[Envelope,
     envelope is written, and it becomes the item's latest.
     """
     directory = ws.raw / envelope.channel / item_key(envelope.external_id)
+    if envelope.channel == DROP_CHANNEL and envelope.scope_reason == DROPPED:
+        # A dropped file keeps the label its item has HERE: the machine it was
+        # dropped on may not have heard yet that the owner relabelled it.
+        held = _revisions(directory)
+        if held and held[-1].sensitivity != envelope.sensitivity:
+            envelope = dataclasses.replace(envelope, sensitivity=held[-1].sensitivity)
     meta = directory / f"{envelope.sha256[:12]}{META_SUFFIX}"
     if not meta.is_file():
         _write_new(directory / envelope.filename, payload)
@@ -425,7 +446,10 @@ def capture(
         },
     )
     if ws.is_writer:
-        return _store(ws, payload, envelope)
+        with outside_job(ws.bundle) as free:
+            if free:
+                return _store(ws, payload, envelope)
+    # (On the writer while an agent job runs: it is admitted when the job ends.)
     return _queue(ws, payload, envelope)
 
 
@@ -590,6 +614,15 @@ def admit(ws: Workspace) -> AdmitReport:
     root = ws.root / INBOX_DIRNAME
     if not root.is_dir():
         return report
+    with outside_job(ws.bundle) as free:
+        # (While an agent job runs, everything waits for it; and no job
+        # starts while batches are being moved into raw/.)
+        if free:
+            _admit_all(ws, root, report)
+    return report
+
+
+def _admit_all(ws: Workspace, root: Path, report: AdmitReport) -> None:
     for machine_dir in sorted(p for p in root.iterdir() if p.is_dir()):
         done = set(_receipts(ws, machine_dir.name))
         for batch in sorted(p for p in machine_dir.iterdir() if p.is_dir()):
@@ -612,8 +645,16 @@ def admit(ws: Workspace) -> AdmitReport:
                 report.waiting.append(label)
                 continue
             if (batch / "result.json").is_file():
-                store_pack(ws, batch, name=batch.name.removeprefix(PACK_PREFIX))
-                report.packs.append(batch.name.removeprefix(PACK_PREFIX))
+                name = batch.name.removeprefix(PACK_PREFIX)
+                held = ws.raw / RESEARCH_CHANNEL / name / "result.json"
+                digest = _pack_digest(batch)
+                if held.is_file() and _file_digest(held) != digest:
+                    # Another run under a name the brain already holds (two
+                    # machines can both have a "pricing"): kept beside it,
+                    # never dropped in its favour.
+                    name = f"{name}-{digest[:8]}"
+                store_pack(ws, batch, name=name)
+                report.packs.append(name)
             elif batch.name.startswith(TOMBSTONE_PREFIX):
                 # Only a batch brainkit named so: a payload that happens to
                 # be called tombstones.json is just a payload.
@@ -639,7 +680,6 @@ def admit(ws: Workspace) -> AdmitReport:
             _receipt(ws, machine_dir.name, batch.name)
             shutil.rmtree(batch)
             report.admitted.append(label)
-    return report
 
 
 def tombstone(ws: Workspace, channel: str, external_id: str, reason: str) -> bool:
@@ -678,9 +718,11 @@ def request_tombstone(
     always the writer. Returns whether anything changed (or was queued).
     """
     if ws.is_writer:
-        if undo:
-            return untombstone(ws, channel, external_id)
-        return tombstone(ws, channel, external_id, reason)
+        with outside_job(ws.bundle) as free:
+            if free and undo:
+                return untombstone(ws, channel, external_id)
+            if free:
+                return tombstone(ws, channel, external_id, reason)
     request = {
         "channel": channel,
         "external_id": external_id,
@@ -717,6 +759,18 @@ def _apply_tombstones(ws: Workspace, batch: Path) -> tuple[list[str], bool]:
         # spaces in a row, and tidying it would name another item.
         channel = str(request.get("channel") or "")
         ident = str(request.get("external_id") or "").strip()
+        asked = _text(request.get("at"))
+        seen = (
+            _revisions(ws.raw / channel / item_key(ident))
+            if _CHANNEL.match(channel) and ident
+            else []
+        )
+        # (A relabel is the owner describing it again, not the item seen again.)
+        seen = [env for env in seen if not env.scope_reason.startswith("relabelled")]
+        if asked and seen and not request.get("undo") and seen[-1].captured_at > asked:
+            # Batches are admitted capture first: the item was seen again
+            # AFTER it was said to be gone, so it is back, and stays.
+            continue
         try:
             if request.get("undo"):
                 untombstone(ws, channel, ident)
@@ -952,6 +1006,8 @@ class NormalizeReport:
     pending: list[str] = field(default_factory=list)
     packs: list[str] = field(default_factory=list)
     refused: list[str] = field(default_factory=list)
+    # Pages raised to the label of a record they are built from.
+    raised: list[str] = field(default_factory=list)
 
     @property
     def changed(self) -> bool:
@@ -1014,6 +1070,9 @@ def normalize(ws: Workspace) -> NormalizeReport:
     ingest every research pack the bundle has not seen (writer)."""
     _require_writer(ws, "normalize")
     report = NormalizeReport()
+    if in_job_window(ws.bundle):
+        report.pending.append("an agent job is running: filing waits until it ends")
+        return report
     known = _existing_records(ws.bundle)
     staging = _scratch(ws.local / "staging", RECORDS_NAMESPACE)
     staged = 0
@@ -1041,15 +1100,121 @@ def normalize(ws: Workspace) -> NormalizeReport:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(_record_markdown(item, body, ws), encoding="utf-8")
         staged += 1
+    staged += _stage_sessions(ws, known, staging)
     if staged:
         outcome = ingest_notes(staging, ws.bundle, namespace=RECORDS_NAMESPACE)
         report.refused += outcome.refused + outcome.skipped
         report.written = [path.stem for path in outcome.written]
+        report.raised = outcome.raised
     shutil.rmtree(staging)
     packs, problems = _ingest_packs(ws)
     report.packs = packs
     report.pending += problems
+    settle_forgotten(ws)
+    _note_unread(ws)
     return report
+
+
+UNREAD_FILENAME = "unread.json"
+_DESCRIPTION_SUFFIX = ".description.md"
+
+
+def unread(ws: Workspace) -> list[str]:
+    """Captured items brainkit holds but cannot read (a picture, a recording, a
+    PDF with no converter installed) and nobody has described yet."""
+    held: dict[tuple[str, str], Path] = {}
+    for item in items(ws):
+        if item.tombstone is None:
+            held[(item.channel, item.latest.external_id)] = item.payload
+    gone = forgotten(ws.bundle)
+    return sorted(
+        f"{channel}:{name}"
+        for (channel, name), payload in held.items()
+        if converter_for(payload)[0] is None
+        and (channel, f"{name}{_DESCRIPTION_SUFFIX}") not in held
+        and record_slug(channel, name) not in gone
+    )
+
+
+def _note_unread(ws: Workspace) -> None:
+    """Leave the list where a session-start hook can read it without walking
+    ``raw/`` (it is synced with the rest of the writer's state)."""
+    path = ws.state / UNREAD_FILENAME
+    text = json.dumps(unread(ws))
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def settle_forgotten(ws: Workspace) -> bool:
+    """Rebuild the indexes when the set of forgotten notes changed since they
+    were last built (writer): an index must not go on listing a note the owner
+    asked to forget, wherever the request was made. True when it rebuilt."""
+    _require_writer(ws, "rebuilding the index")
+    gone = sorted(forgotten(ws.bundle))
+    stamp = ws.local / "forgotten.seen"
+    try:
+        seen = json.loads(stamp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        seen = []
+    if seen == gone or not (ws.bundle / NOTES_DIRNAME).is_dir():
+        return False
+    build_index(ws.bundle)
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(json.dumps(gone), encoding="utf-8")
+    return True
+
+
+def _stage_sessions(
+    ws: Workspace, known: Mapping[str, tuple[str, str, str]], staging: Path
+) -> int:
+    """Stage a record for every finished agent session that has none yet, or
+    has grown since. The transcript under ``sessions/`` is the original (it is
+    not copied into ``raw/``); the record is always ``restricted``."""
+    if not ws.flag("sessions", "records"):
+        return 0
+    staged = 0
+    gone = forgotten(ws.bundle)
+    for info in sessions.finished(ws):
+        slug = record_slug(sessions.RECORD_CHANNEL, info.session_id)
+        if slug in gone or known.get(slug, ("", "", ""))[2] == info.updated_at:
+            continue
+        try:
+            body = sessions.render(info.path)
+        except OSError:
+            continue
+        if not body.strip():
+            continue
+        where = "/".join(part for part in (info.repo, info.rel) if part)
+        meta: dict[str, object] = {
+            "title": sessions._safe(info.first_prompt, 120)
+            or f"Agent session {info.session_id[:8]}",
+            "slug": slug,
+            "type": "record",
+            "source": f"{sessions.RECORD_CHANNEL}:{info.session_id}",
+            "channel": sessions.RECORD_CHANNEL,
+            "external_id": info.session_id,
+            "content_digest": f"sha256:{hashlib.sha256(body.encode()).hexdigest()}",
+            "published": info.updated_at,
+            "captured": info.updated_at,
+            "source_type": sessions.RECORD_CHANNEL,
+            "sensitivity": SENSITIVITIES[-1],
+            "raw": info.path.relative_to(ws.root).as_posix(),
+            "participants": [f"{sessions.AGENT} on {info.machine}"],
+        }
+        if where:
+            meta["link"] = where
+        target = staging / sessions.RECORD_CHANNEL / f"{item_key(info.session_id)}.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"{_frontmatter(meta)}\n\n{body}\n", encoding="utf-8")
+        staged += 1
+    return staged
 
 
 def _pack_digest(pack: Path) -> str:
@@ -1136,11 +1301,13 @@ def submit_pack(ws: Workspace, pack: Path) -> tuple[Path, bool]:
     pack = pack.resolve()
     if not (pack / "result.json").is_file():
         raise CaptureError(f"{pack} is not a research pack (no result.json)")
-    if not ws.is_writer:
-        return (
-            publish_batch(ws, pack, f"{PACK_PREFIX}{pack.name}", ignore=_PACK_SKIP),
-            False,
-        )
-    target = store_pack(ws, pack)
-    _ingest_packs(ws)
-    return target, True
+    if ws.is_writer:
+        with outside_job(ws.bundle) as free:
+            if free:
+                target = store_pack(ws, pack)
+                _ingest_packs(ws)
+                return target, True
+    return (
+        publish_batch(ws, pack, f"{PACK_PREFIX}{pack.name}", ignore=_PACK_SKIP),
+        False,
+    )

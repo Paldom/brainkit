@@ -8,6 +8,93 @@ and this project adheres to
 
 ## [Unreleased]
 
+brainkit is now meant to be used without typing its commands: an agent runs
+them, a folder takes files, and a project's sessions find its brain by
+themselves. It works with or without researchkit.
+
+### Added
+
+- An animated tour of the project in the README (`docs/demo/tutorial.gif`).
+- **`brainkit setup`**: one step gives a project a brain. It creates the
+  workspace beside the code (`~/brains/<name>`), links the repository to it on
+  this machine, creates a `drop/` folder and installs the timer. New material in
+  a workspace it creates is private (`[intake] sensitivity = "restricted"`) and
+  page drafting is on, with drafts waiting for approval. `--join HOST:PATH`
+  joins an existing workspace from a second machine; it refuses to create a
+  second brain for a repository that already points at one.
+- **A drop folder.** A file put in `<workspace>/drop/` is captured within
+  minutes as a record (`drop:<machine>/<path>`) and stays where it was put. A
+  whole folder keeps its paths, a researchkit run folder is ingested as
+  research, a top-level folder named after a label sets it, and a file that
+  cannot be read (a picture, a recording) is kept and listed as waiting for a
+  description. `brainkit drop` runs the scan now.
+- **`brainkit forget`**: hide notes from every reader at once. The list is kept
+  per machine and travels with sync, so it needs no writer to be reachable.
+  `forget --purge --yes` deletes what was forgotten and the originals, on the
+  writer. A forgotten note stays as private as it was for the checks that
+  protect an audience, and indexes stop listing it.
+- **`brainkit label ID LEVEL`**: say how private a note is. A page cannot go
+  below the notes it was built from, and a note that becomes more private takes
+  the pages built from it along (so does a capture that arrives again under a
+  stricter label).
+- **`[intake] sensitivity`**: one label for new material. `capture` uses it when
+  no `--sensitivity` is given, and every note a research run adds gets it. A
+  label set later survives a re-ingest.
+- **Finished agent sessions are searchable** with `[sessions] records = true`
+  (`setup` turns it on): a session that ended, or has been quiet for an hour, is
+  filed as a `restricted` record rendered from its transcript, without thinking,
+  without anything that looks like a credential and without brainkit's own
+  output. Page drafting does not read these records unless
+  `[sessions] compile = true`.
+- **MCP `capture`**: in a workspace, the MCP server can keep a text the owner
+  asked an agent to remember, as a private record. It takes no path, edits
+  nothing, and is not offered under a sensitivity ceiling or over a bare bundle.
+- `capture` takes folders, records a page's address with `--url`, and leaves out
+  a payload that looks like it holds a credential (`--allow-secrets`). A record
+  captured with a web address is cited by that address.
+- `pointer --hook`, for a session-start hook: silent where no brain is linked,
+  and it adds what is waiting for the owner (drafted updates, files that need a
+  description, open research questions), as counts and ids only.
+- From a machine that does not write the brain, `proposals apply|reject|undo`,
+  `label` and `forget --purge --yes` are carried out on the writer over ssh, and
+  the writer's proposals are listed.
+- `doctor` reports the research tool, as optional.
+
+### Changed
+
+- **A linked repository finds its brain.** A command run in a repository mapped
+  to a registered workspace uses that workspace, even when the repository has a
+  `brain/` folder of its own. Before, only sessions were matched this way.
+- **The Claude Code plugin's session-start pointer is on by default** and prints
+  nothing in a folder with no brain. `BRAINKIT_HOOKS=0` turns it off (it was
+  opt-in with `BRAINKIT_HOOKS=1`). The plugin now also registers the MCP server.
+- **The MCP server starts where there is no brain**, and says so when a tool is
+  called, so a client that lists it for every project shows no broken server.
+- **Research without researchkit.** When the research command is not installed,
+  `research run` marks nothing as run and exits 3 with what to do instead, and
+  the scheduled research step is skipped. Before, the request was marked failed.
+- The `links` job runs every 5 minutes (was 15) and also takes the drop folder.
+- `drop/` is never committed: it joins the folders a workspace's `.gitignore`
+  excludes (the block is refreshed by `init` and `setup`).
+
+### Fixed
+
+- **A capture made while an agent job ran could be deleted.** A job is judged by
+  what changed outside its folder while its agent ran, and what changed is put
+  back; a file captured, dropped or admitted in that time was taken for the
+  agent's doing and removed. Nothing else now writes the brain or `raw/` in that
+  window: captures and research runs wait in the inbox and are filed when the
+  job ends, and a page write is refused as busy.
+
+### Upgrading
+
+- Nothing changes for an existing workspace until you ask: sessions are not
+  filed as records, and page drafting stays off. `brainkit setup <name>` turns
+  both on and makes new material private.
+- Existing workspaces keep their labels: `[intake] sensitivity` is unset, so
+  captures stay `internal` and research notes unlabelled, until you set it (or
+  run `brainkit setup <name>`, which sets it to `restricted`).
+
 ## [0.5.1] - 2026-12-03
 
 ### Fixed

@@ -700,6 +700,7 @@ def test_check_runs_everything_in_order(
         "rsync",
         "ssh",
         "git",
+        "research",
         "converters",
         "converters",
         "claude-code",

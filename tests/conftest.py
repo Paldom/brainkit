@@ -37,6 +37,8 @@ def _isolated_machine(
     )
     monkeypatch.setenv("BRAINKIT_MACHINE", "testbox")
     monkeypatch.delenv("BRAINKIT_WORKSPACE", raising=False)
+    # (An agent harness running the tests names its own project here.)
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
     monkeypatch.delenv("BRAINKIT_MAX_SENSITIVITY", raising=False)
     yield
     set_read_ceiling("")  # a ceiling is process-wide: never leak one into the next test

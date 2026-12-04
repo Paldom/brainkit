@@ -350,6 +350,20 @@ def check_agent(ws: Workspace) -> list[Check]:
     return [Check("agent", "fail", detail, "install it, or set [agent] command")]
 
 
+def check_research(ws: Workspace) -> Check:
+    """The research tool is optional: without it an agent researches itself."""
+    command = ws.strings("research", "command")
+    found = shutil.which(command[0]) if command else None
+    if found:
+        return Check("research", "ok", found)
+    return Check(
+        "research",
+        "info",
+        f"{' '.join(command) or 'researchkit'} is not installed: brainkit works "
+        "without it (an agent researches and files what it read)",
+    )
+
+
 def check_converters() -> list[Check]:
     checks: list[Check] = []
     for name, (without, fix) in _CONVERTERS.items():
@@ -592,6 +606,7 @@ def check(
         *check_peer(ws, run, deep=deep),
         *check_git_policy(ws, run, deep=deep),
         *check_agent(ws),
+        check_research(ws),
         *check_converters(),
         *check_claude_code(ws, home),
         *check_repos(ws),

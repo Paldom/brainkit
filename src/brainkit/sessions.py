@@ -434,6 +434,13 @@ def _git_state(cwd: Path, run: Run) -> tuple[str, str, bool]:
 # --- capture ----------------------------------------------------------------
 
 
+def _forgotten(ws: Workspace, session_id: str) -> bool:
+    from brainkit import bronze
+    from brainkit.brain import forgotten
+
+    return bronze.record_slug(RECORD_CHANNEL, session_id) in forgotten(ws.bundle)
+
+
 def capture(
     ws: Workspace,
     session_id: str,
@@ -453,6 +460,8 @@ def capture(
     """
     if not _ID.match(session_id):
         raise SessionError(f"invalid session id {session_id!r}")
+    if _forgotten(ws, session_id):
+        return None  # the owner asked the brain to forget it: not copied again
     target = target or _in_workspace(ws, cwd)
     if target is None:
         raise SessionError(
@@ -575,6 +584,103 @@ def sweep(ws: Workspace, *, run: Run = _run) -> list[Captured]:
             if done is not None:
                 captured.append(done)
     return captured
+
+
+# --- a session as knowledge ---------------------------------------------------
+
+RECORD_CHANNEL = "sessions"
+# A session still being written would be filed again on every pass.
+_SETTLED = dt.timedelta(hours=1)
+_TOOL_CHARS = 2000
+_INPUT_CHARS = 600
+_RECORD_CHARS = 400_000
+_LEFT_OUT = "[left out: it looked like a credential]"
+
+
+def finished(ws: Workspace, *, now: dt.datetime | None = None) -> list[SessionInfo]:
+    """Sessions worth filing as records: ended, or quiet for an hour."""
+    moment = now or dt.datetime.now(dt.UTC)
+    return [
+        info
+        for info in list_sessions(ws)
+        if info.path.is_file()
+        and (
+            info.ended
+            or (
+                (updated := _when(info.updated_at)) is not None
+                and moment - updated >= _SETTLED
+            )
+        )
+    ]
+
+
+def _safe(text: str, limit: int) -> str:
+    """``text`` cut to ``limit``, or a placeholder when it holds a secret."""
+    from brainkit import trust
+
+    if "secret" in trust.labels(text):
+        return _LEFT_OUT
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _blocks(record: Mapping[str, object]) -> list[Mapping[str, object]]:
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, Mapping) else None
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if not isinstance(content, list):
+        return []
+    return [block for block in content if isinstance(block, Mapping)]
+
+
+def _result_text(block: Mapping[str, object]) -> str:
+    content = block.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(
+        _str(part, "text") for part in content if isinstance(part, Mapping)
+    )
+
+
+def render(path: Path) -> str:
+    """One transcript as markdown: what was said, each tool call and what came
+    back (cut short), in order. Thinking is left out, and so is anything that
+    looks like a credential, and so is what brainkit itself returned (a
+    session must not become a source that cites the brain back to itself)."""
+    lines: list[str] = []
+    own: set[str] = set()  # tool calls that were brainkit reading this brain
+    size = 0
+    for record in _records(path, 0, path.stat().st_size):
+        role = _str(record, "type")
+        if role not in _SPEAKERS or record.get("isMeta") is True:
+            continue
+        for block in _blocks(record):
+            kind = block.get("type")
+            if kind == "text" and _str(block, "text").strip():
+                said = _safe(_str(block, "text").strip(), _RECORD_CHARS)
+                piece = f"**{_SPEAKERS[role]}:** {said}"
+            elif kind == "tool_use":
+                call = json.dumps(block.get("input"), ensure_ascii=False)
+                name = _str(block, "name")
+                if "brainkit" in call or "brainkit" in name:
+                    own.add(_str(block, "id"))
+                piece = f"> used `{name}`: {_safe(call, _INPUT_CHARS)}"
+            elif kind == "tool_result" and _str(block, "tool_use_id") not in own:
+                result = _result_text(block).strip()
+                if not result:
+                    continue
+                fence = "~~~~"
+                piece = f"{fence}\n{_safe(result, _TOOL_CHARS)}\n{fence}"
+            else:
+                continue
+            size += len(piece)
+            if size > _RECORD_CHARS:
+                lines.append("_The rest of this session is not shown here._")
+                return "\n\n".join(lines)
+            lines.append(piece)
+    return "\n\n".join(lines)
 
 
 # --- listing and resuming ---------------------------------------------------

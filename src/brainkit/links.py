@@ -53,7 +53,7 @@ from pathlib import Path
 from brainkit import bronze, targets, trust
 from brainkit.brain import _iter_notes
 from brainkit.targets import Run
-from brainkit.workspace import Workspace, glob_pattern
+from brainkit.workspace import RESERVED_CHANNELS, Workspace, glob_pattern
 
 DEFAULT_INCLUDE = ("*.md", "docs/**")
 HISTORY_ID = "(history)"
@@ -428,8 +428,11 @@ def _taken(
 def _scan_one(ws: Workspace, link: Link, run: Run) -> Scan:
     # The name becomes a folder under .brainkit/links and a channel in raw/,
     # and the url and branch become git arguments: none may be more than that.
-    if not _NAME.match(link.name):
-        raise LinkError("its name must be lowercase letters, digits, '-' or '_'")
+    if not _NAME.match(link.name) or link.name in RESERVED_CHANNELS:
+        raise LinkError(
+            "its name must be lowercase letters, digits, '-' or '_', and not one "
+            "brainkit files its own records under"
+        )
     if link.url.startswith("-") or link.branch.startswith("-"):
         raise LinkError("its url and branch may not start with '-'")
     folder, commit = _folder(ws, link, run)

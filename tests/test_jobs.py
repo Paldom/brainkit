@@ -309,11 +309,15 @@ def test_tick_runs_what_is_due_in_configured_order(ws: Workspace) -> None:
     outcomes = jobs.tick(ws, _runners(calls), now=NOON)
     assert calls == DUE_AT_NOON
     assert outcomes == [Outcome(name, "ok", f"{name} ran") for name in DUE_AT_NOON]
-    # A minute later nothing is due; after five, sync is again.
+    # A minute later nothing is due; after five, sync and links are again.
     assert jobs.tick(ws, _runners(calls), now=NOON + MINUTE) == []
-    assert _names(jobs.tick(ws, _runners(calls), now=NOON + 5 * MINUTE)) == ["sync"]
+    assert _names(jobs.tick(ws, _runners(calls), now=NOON + 5 * MINUTE)) == [
+        "sync",
+        "links",
+    ]
     assert _names(jobs.tick(ws, _runners(calls), now=NOON + 10 * MINUTE)) == [
         "sync",
+        "links",
         "normalize",
     ]
 

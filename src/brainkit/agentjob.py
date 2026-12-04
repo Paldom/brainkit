@@ -33,6 +33,7 @@ agent that has connectors to save what is new in a source, verbatim.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -47,6 +48,7 @@ from pathlib import Path
 from brainkit import bronze, parse_note, trust
 from brainkit.brain import (
     _HISTORY,
+    WriterBusyError,
     _atomic_write,
     _by_slug,
     _frontmatter,
@@ -59,8 +61,11 @@ from brainkit.brain import (
     _unlink,
     _writer_lock,
     build_index,
+    in_job_window,
     ingest_notes,
+    job_window,
     lint,
+    outside_job,
 )
 from brainkit.evaluate import evaluate, load_cases
 from brainkit.workspace import (
@@ -68,6 +73,7 @@ from brainkit.workspace import (
     LOCAL_DIRNAME,
     LOCAL_FILENAME,
     PROFILE_FILENAME,
+    RESERVED_CHANNELS,
     RULES_FILENAME,
     Workspace,
 )
@@ -236,13 +242,20 @@ def _save(run: JobRun, **extra: object) -> JobRun:
     return run
 
 
+def _job_roots(ws: Workspace) -> list[Path]:
+    """Where jobs can be read from: a mirror has its own, and the writer's
+    (which arrive by sync, and are what the owner is asked to approve)."""
+    return [ws.dreams] if ws.is_writer else [_jobs_root(ws), ws.dreams]
+
+
 def load(ws: Workspace, job_id: str) -> JobRun:
     """The job ``job_id`` (or a unique prefix of it)."""
-    root = _jobs_root(ws)
-    matches = (
-        sorted(p for p in root.iterdir() if p.is_dir() and p.name.startswith(job_id))
+    matches = sorted(
+        p
+        for root in _job_roots(ws)
         if root.is_dir() and job_id
-        else []
+        for p in root.iterdir()
+        if p.is_dir() and p.name.startswith(job_id)
     )
     exact = [p for p in matches if p.name == job_id]
     matches = exact or matches  # a full id is never ambiguous
@@ -264,11 +277,17 @@ def load(ws: Workspace, job_id: str) -> JobRun:
 
 def runs(ws: Workspace) -> list[JobRun]:
     """Every job in this workspace, newest first."""
-    root = _jobs_root(ws)
-    if not root.is_dir():
-        return []
-    names = sorted((p.name for p in root.iterdir() if p.is_dir()), reverse=True)
-    return [load(ws, name) for name in names if not name.startswith(".")]
+    names = sorted(
+        {
+            p.name
+            for root in _job_roots(ws)
+            if root.is_dir()
+            for p in root.iterdir()
+            if p.is_dir() and not p.name.startswith(".")
+        },
+        reverse=True,
+    )
+    return [load(ws, name) for name in names]
 
 
 def _list(value: object) -> list[object]:
@@ -307,8 +326,13 @@ def _gold(ws: Workspace) -> dict[str, str]:
 def _records(ws: Workspace) -> list[dict[str, str]]:
     """Every live record note, oldest first."""
     found = []
+    # A transcript is instruction-shaped text an agent wrote: pages are not
+    # drafted from it unless the owner says so.
+    skipped = () if ws.flag("sessions", "compile") else ("sessions",)
     for path, note in _iter_notes(ws.bundle):
         if note.meta.get("type") != "record" or note.meta.get("status"):
+            continue
+        if note.meta.get("channel") in skipped:
             continue
         found.append(
             {
@@ -430,6 +454,11 @@ def _plan_pull(ws: Workspace, only: str) -> tuple[dict[str, object], str]:
             else "no [sources.*] configured in the profile"
         )
     for source in sources:
+        if source["name"] in RESERVED_CHANNELS:
+            return {}, (
+                f"[sources.{source['name']}]: brainkit files its own records "
+                "under that name; call the source something else"
+            )
         try:
             bronze._envelope(
                 ws,
@@ -634,7 +663,8 @@ def _keep_copies(ws: Workspace, keep: Path) -> None:
             shutil.copy2(ws.root / name, keep / name)
     if (ws.root / EVAL_DIRNAME).is_dir():
         shutil.copytree(ws.root / EVAL_DIRNAME, keep / EVAL_DIRNAME)
-    for path, note in _iter_notes(ws.bundle):
+    # (Forgotten pages too: hidden from readers, still to be put back.)
+    for path, note in _iter_notes(ws.bundle, with_forgotten=True):
         if note.meta.get("type") in GOLD_TYPES:
             target = keep / path.relative_to(ws.root)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1002,6 +1032,11 @@ def run(
         raise JobError(
             f"{kind} runs on the writer ({ws.writer}); this machine is {ws.machine}"
         )
+    if not plan_only and in_job_window(ws.bundle):
+        # Before a job folder exists: one agent at a time in a workspace.
+        raise JobError(
+            "another agent job is running in this workspace; try again when it ends"
+        )
     if kind == "pull":
         plan, nothing = _plan_pull(ws, source)
     elif kind == "compile":
@@ -1031,13 +1066,24 @@ def run(
         return _save(job)
 
     argv, instruction = _agent_argv(ws, kind, job.directory)
-    before = _snapshot(ws)
-    _keep_copies(ws, job.directory / "guard")
-    env = {**child_env(ws), "BRAINKIT_JOB": kind, "BRAINKIT_AGENT_JOB": job.id}
-    timeout = max(1, ws.number("agent", "timeout_minutes")) * 60
-    code, output = spawn(argv, job.directory, env, timeout, instruction)
-    (job.directory / "agent.log").write_text(output, encoding="utf-8")
-    strayed = _guard(ws, job.directory / "guard", before)
+    # Nothing else writes the bundle or raw/ while the agent runs: whatever
+    # changed there in that time is taken for the agent's doing, and undone.
+    window = contextlib.ExitStack()
+    try:
+        window.enter_context(job_window(ws.bundle))
+    except WriterBusyError as e:
+        # The brain was being written for too long: not this round.
+        job.status = "failed"
+        job.message = str(e)
+        return _save(job)
+    with window:
+        before = _snapshot(ws)
+        _keep_copies(ws, job.directory / "guard")
+        env = {**child_env(ws), "BRAINKIT_JOB": kind, "BRAINKIT_AGENT_JOB": job.id}
+        timeout = max(1, ws.number("agent", "timeout_minutes")) * 60
+        code, output = spawn(argv, job.directory, env, timeout, instruction)
+        (job.directory / "agent.log").write_text(output, encoding="utf-8")
+        strayed = _guard(ws, job.directory / "guard", before)
     shutil.rmtree(job.directory / "guard", ignore_errors=True)
     if strayed:
         job.status = "failed"
@@ -1069,16 +1115,25 @@ def _finish_pull(ws: Workspace, job: JobRun, plan: Mapping[str, object]) -> JobR
         ]
         if not payloads:
             notes.append(f"{name}: nothing new")
-        elif ws.is_writer:
-            outcome = bronze.capture_batch(ws, folder, forced=forced)
-            notes.append(
-                f"{name}: {len(outcome.captured)} captured, "
-                f"{outcome.unchanged} unchanged, {len(outcome.quarantined)} quarantined"
-            )
-            job.problems += outcome.quarantined
         else:
-            bronze.publish_batch(ws, folder, f"pull-{job.id}-{name}", forced=forced)
-            notes.append(f"{name}: {len(payloads)} item(s) queued for {ws.writer}")
+            with outside_job(ws.bundle) as free:
+                # (Stored here only on the writer, and only while no other
+                # job's window is open: else it waits in the inbox.)
+                outcome = (
+                    bronze.capture_batch(ws, folder, forced=forced)
+                    if ws.is_writer and free
+                    else None
+                )
+            if outcome is None:
+                bronze.publish_batch(ws, folder, f"pull-{job.id}-{name}", forced=forced)
+                notes.append(f"{name}: {len(payloads)} item(s) queued for {ws.writer}")
+            else:
+                notes.append(
+                    f"{name}: {len(outcome.captured)} captured, "
+                    f"{outcome.unchanged} unchanged, "
+                    f"{len(outcome.quarantined)} quarantined"
+                )
+                job.problems += outcome.quarantined
         # Only now: a failed pull leaves its cursor where it was.
         _set_cursor(ws, f"pull:{name}", str(plan["cursor"]))
     job.status = "captured"

@@ -67,11 +67,29 @@ def test_plugin_manifest_points_at_the_skill() -> None:
     assert "BRAINKIT_HOOKS" in command and command.endswith("|| true")
 
 
-def test_session_hook_is_opt_in_and_silent(tmp_path: Path) -> None:
+def test_session_hook_is_on_quiet_and_can_be_switched_off(tmp_path: Path) -> None:
     manifest = json.loads((REPO / ".claude-plugin" / "plugin.json").read_text())
     command = json.loads((REPO / manifest["hooks"]).read_text())["hooks"][
         "SessionStart"
     ][0]["hooks"][0]["command"]
+    # It asks for the quiet pointer: nothing is printed where no brain is linked.
+    assert "brainkit pointer --hook" in command
+    assert manifest["mcpServers"] == {
+        "brainkit": {"command": "brainkit", "args": ["mcp"]}
+    }
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "brainkit").write_text("#!/bin/sh\necho POINTER\n")
+    (fake / "brainkit").chmod(0o755)
+    path = f"{fake}:/usr/bin:/bin"
+    for env, said in (({}, "POINTER\n"), ({"BRAINKIT_HOOKS": "0"}, "")):
+        done = subprocess.run(
+            ["sh", "-c", command],
+            capture_output=True,
+            text=True,
+            env={"PATH": path, **env},
+        )
+        assert done.returncode == 0 and done.stdout == said
     off = subprocess.run(
         ["sh", "-c", command],
         capture_output=True,

@@ -1,7 +1,7 @@
 {
   "name": "brainkit",
   "version": "0.5.1",
-  "description": "Portable, cited agent brain: Git-native markdown research notes with gated writes, lexical retrieval with abstention, trust labels and a read-only MCP server.",
+  "description": "Portable, cited agent brain: Git-native markdown notes with gated writes, lexical retrieval with abstention, trust labels and an MCP server. Sessions in a linked project find its brain by themselves.",
   "author": { "name": "Paldom" },
   "homepage": "https://github.com/Paldom/brainkit",
   "repository": "https://github.com/Paldom/brainkit",
@@ -15,5 +15,11 @@
     "citations"
   ],
   "skills": ["./.claude/skills/"],
-  "hooks": "./hooks/hooks.json"
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": {
+    "brainkit": {
+      "command": "brainkit",
+      "args": ["mcp"]
+    }
+  }
 }

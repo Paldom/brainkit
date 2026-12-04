@@ -35,9 +35,16 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from brainkit import agentjob, bronze, links, targets, trust
+from brainkit import agentjob, bronze, curate, links, targets, trust
+from brainkit import drop as dropbox
 from brainkit.agentjob import JobError, JobRun, Spawn
-from brainkit.brain import SENSITIVITIES, WriterBusyError, _iter_notes, lint
+from brainkit.brain import (
+    SENSITIVITIES,
+    WriterBusyError,
+    _iter_notes,
+    job_window,
+    lint,
+)
 from brainkit.targets import Pending, Run, Target, TargetError
 from brainkit.workspace import (
     REFRESH_MODES,
@@ -380,6 +387,10 @@ def _update_one(
         return _close(job, target, "failed", f"{target.name}: {e}")
     try:
         done = _run_agent(ws, target, mode, todo, approved, job, work, spawn, run)
+    except WriterBusyError as e:
+        # No agent ran: the brain was busy. Not a failure of these changes, so
+        # nothing is remembered against them and the next round tries again.
+        return _close(job, target, "failed", f"{target.name}: {e}")
     except (ValueError, OSError) as e:  # TargetError and JobError are ValueErrors
         done = _close(job, target, "failed", f"{target.name}: {e}")
     finally:
@@ -439,22 +450,25 @@ def _run_agent(
         _prompt(ws, target, mode, work, approved is not None), encoding="utf-8"
     )
 
-    before = agentjob._snapshot(ws)
-    # The copies hold every authored page, whatever its sensitivity: they are
-    # kept where this agent cannot read them, not in its job folder.
-    keep = ws.local / "guard" / job.id
-    agentjob._keep_copies(ws, keep)
-    env = {
-        **agentjob.child_env(ws),
-        "BRAINKIT_JOB": UPDATE,
-        "BRAINKIT_AGENT_JOB": job.id,
-        "BRAINKIT_WORKSPACE": str(ws.root),
-        "BRAINKIT_MAX_SENSITIVITY": target.audience,
-    }
-    timeout = max(1, ws.number("agent", "timeout_minutes")) * 60
-    code, output = spawn(argv, job.directory, env, timeout, instruction)
-    (job.directory / "agent.log").write_text(output, encoding="utf-8")
-    strayed = agentjob._guard(ws, keep, before)
+    # As for every agent job: nothing else writes the bundle or raw/ while
+    # the agent runs, or the guard would undo it.
+    with job_window(ws.bundle):
+        before = agentjob._snapshot(ws)
+        # The copies hold every authored page, whatever its sensitivity: they are
+        # kept where this agent cannot read them, not in its job folder.
+        keep = ws.local / "guard" / job.id
+        agentjob._keep_copies(ws, keep)
+        env = {
+            **agentjob.child_env(ws),
+            "BRAINKIT_JOB": UPDATE,
+            "BRAINKIT_AGENT_JOB": job.id,
+            "BRAINKIT_WORKSPACE": str(ws.root),
+            "BRAINKIT_MAX_SENSITIVITY": target.audience,
+        }
+        timeout = max(1, ws.number("agent", "timeout_minutes")) * 60
+        code, output = spawn(argv, job.directory, env, timeout, instruction)
+        (job.directory / "agent.log").write_text(output, encoding="utf-8")
+        strayed = agentjob._guard(ws, keep, before)
     shutil.rmtree(keep, ignore_errors=True)
     if strayed:
         return _close(
@@ -785,6 +799,17 @@ def _research_one(
     return ResearchRun(topic=topic, mode=name, ok=ok, message=message)
 
 
+class ResearchUnavailable(JobError):
+    """The research command is not on this machine. brainkit works without
+    it: an agent can do the research itself and file what it read."""
+
+
+def available(ws: Workspace) -> bool:
+    """Whether ``[research] command`` can be run here."""
+    command = ws.strings("research", "command")
+    return bool(command) and shutil.which(command[0]) is not None
+
+
 def research(
     ws: Workspace,
     topic: str = "",
@@ -801,6 +826,13 @@ def research(
         if topic
         else due(ws, owner=owner)[: max(1, ws.number("research", "max_runs"))]
     )
+    if todo and spawn is agentjob._spawn and not available(ws):
+        # Before anything is marked as run: the queue keeps what was asked.
+        raise ResearchUnavailable(
+            f"{' '.join(ws.strings('research', 'command')) or 'researchkit'} is "
+            "not installed on this machine, so brainkit cannot run research by "
+            "itself"
+        )
     return [
         _research_one(ws, subject, chosen or mode, asked_at, spawn)
         for subject, chosen, asked_at in todo
@@ -849,7 +881,10 @@ def _step_links(ws: Workspace, spawn: Spawn, run: Run) -> tuple[str, bool]:
 
 
 def _step_research(ws: Workspace, spawn: Spawn, run: Run) -> tuple[str, bool]:
-    runs = research(ws, spawn=spawn)
+    try:
+        runs = research(ws, spawn=spawn)
+    except ResearchUnavailable as e:
+        return f"skipped: {e}", True
     if not runs:
         return "nothing due", True
     return (
@@ -895,6 +930,18 @@ def brief(ws: Workspace, round_lines: Sequence[str] = ()) -> str:
         for row in requests(ws)
         if row.get("status") == "open" and not ws.flag("research", "auto")
     ]
+    waiting += [
+        f"- `{name}` is kept but cannot be read: describe or transcribe it "
+        f"(capture the text as `{name.split(':', 1)[1]}{dropbox.DESCRIPTION_SUFFIX}` "
+        "in the same channel)"
+        for name in dropbox.undescribed(ws)
+    ]
+    forgotten = curate.waiting(ws)
+    if forgotten:
+        waiting.append(
+            f"- {len(forgotten)} forgotten note(s) are hidden but not deleted "
+            "(`brainkit forget --purge`)"
+        )
     lines += waiting or ["Nothing."]
 
     declared = targets.load(ws)

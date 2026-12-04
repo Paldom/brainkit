@@ -44,6 +44,7 @@ import pathlib
 import re
 import sys
 import tempfile
+import time
 import unicodedata
 import urllib.parse
 from collections import Counter
@@ -538,6 +539,93 @@ def _try_lock(fd: int) -> bool:
     return True
 
 
+_JOB_LOCK = "job.lock"
+# How long a job waits for writes in progress before it gives up for this round.
+WINDOW_WAIT_SECONDS = 20.0
+
+
+@contextmanager
+def job_window(brain_dir: Path) -> Iterator[None]:
+    """Held while an agent job's agent runs.
+
+    The job is judged by what changed outside its folder while it ran, and
+    what changed is put back. So nothing else may write the bundle or ``raw/``
+    in that window: a capture made meanwhile waits in the inbox, and every
+    bundle write is refused as busy (:func:`in_job_window`).
+    """
+    state = brain_dir / ".brainkit"
+    state.mkdir(parents=True, exist_ok=True)
+    fd = os.open(state / _JOB_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        # The window opens only between writes, never on top of one that is
+        # half done (it would be taken for the agent's and undone). Bundle
+        # writers hold the writer lock; writers of raw/ hold this lock shared
+        # (:func:`outside_job`). Both are waited for, for a while.
+        deadline = time.monotonic() + WINDOW_WAIT_SECONDS
+        while True:
+            try:
+                with _writer_lock(brain_dir, local_only=True):
+                    taken = _try_lock(fd)
+            except WriterBusyError:
+                taken = False
+            if taken:
+                break
+            if time.monotonic() >= deadline:
+                raise WriterBusyError(
+                    f"{brain_dir} is being written, or another agent job is "
+                    "running in it; this job will run on a later round"
+                )
+            time.sleep(0.2)
+        yield
+    finally:
+        os.close(fd)  # releases the OS lock
+
+
+@contextmanager
+def outside_job(brain_dir: Path) -> Iterator[bool]:
+    """For a writer of ``raw/``: yields True, and keeps an agent job's window
+    from opening, for as long as the block runs; yields False when a window is
+    open already (the caller queues what it has instead of writing it)."""
+    state = brain_dir / ".brainkit"
+    try:
+        state.mkdir(parents=True, exist_ok=True)
+        fd = os.open(state / _JOB_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError:
+        yield True  # no bundle to guard yet
+        return
+    try:
+        yield _try_shared(fd)
+    finally:
+        os.close(fd)
+
+
+def in_job_window(brain_dir: Path) -> bool:
+    """Whether an agent job's agent is running in this bundle right now."""
+    try:
+        fd = os.open(brain_dir / ".brainkit" / _JOB_LOCK, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        return not _try_shared(fd)
+    finally:
+        os.close(fd)
+
+
+def _try_shared(fd: int) -> bool:
+    """Take a shared, non-blocking OS lock on ``fd``; False while a job holds
+    it exclusively. Shared, so two readers asking at once do not each take the
+    other for a job."""
+    if sys.platform == "win32":  # pragma: no cover - exercised on Windows only
+        return _try_lock(fd)
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
 @contextmanager
 def _writer_lock(brain_dir: Path, *, local_only: bool = False) -> Iterator[None]:
     """Single-writer lock: an OS file lock on ``<brain>/.brainkit/lock``.
@@ -579,6 +667,13 @@ def _writer_lock(brain_dir: Path, *, local_only: bool = False) -> Iterator[None]
             raise WriterBusyError(
                 f"{brain_dir} is being written by another brainkit process "
                 f"(lock: {lock}); retry when it finishes"
+            )
+        # Asked with the lock in hand: a job takes this same lock to open its
+        # window, so one of the two always sees the other.
+        if not local_only and in_job_window(brain_dir):
+            raise WriterBusyError(
+                f"an agent job is running in {brain_dir}: what it changes is "
+                "checked when it ends, so nothing else may write until then"
             )
         os.ftruncate(fd, 0)
         os.write(fd, f"{os.getpid()}\n".encode())  # informational only
@@ -638,8 +733,19 @@ def _write_note(path: Path, meta: Meta, body: str) -> None:
     was actually produced.
     """
     body = body.rstrip("\n")
-    if path.is_file():
-        previous = path.read_text(encoding="utf-8")
+    previous = path.read_text(encoding="utf-8") if path.is_file() else None
+    if "sensitivity" not in meta:
+        # A writer that names no label does not take one away: the note keeps
+        # the one it has (the owner may have set it), and a new note gets the
+        # workspace's label for new material.
+        kept = (
+            _new_label(path)
+            if previous is None
+            else parse_note(previous).meta.get("sensitivity", "")
+        )
+        if kept:
+            meta = {**meta, "sensitivity": kept}
+    if previous is not None:
         stamped = dict(meta)
         raw = parse_note(previous).meta.get("generated", "")
         try:
@@ -651,6 +757,21 @@ def _write_note(path: Path, meta: Meta, body: str) -> None:
             if f"{_frontmatter(stamped)}\n\n{body}\n" == previous:
                 return
     _atomic_write(path, f"{_frontmatter(meta)}\n\n{body}\n")
+
+
+# The label a NEW note gets when its writer names none, per bundle being
+# ingested into (resolved path -> label). Set while a research pack is ingested
+# into a workspace whose profile says how private new material is (``[intake]
+# sensitivity``); per bundle, because one process may feed several at once.
+_NEW_LABELS: dict[Path, str] = {}
+
+
+def _new_label(path: Path) -> str:
+    where = path.resolve()
+    for root, label in list(_NEW_LABELS.items()):
+        if where.is_relative_to(root):
+            return label
+    return ""
 
 
 def _generated() -> dict[str, str]:
@@ -1339,9 +1460,10 @@ def ingest_research_project(
     if ws is not None:
         from brainkit import bronze
 
-        if not ws.is_writer:
+        if not ws.is_writer or in_job_window(brain_dir):
             # Every caller keeps working on a mirror — the CLI, researchkit's
             # `--brain` and `brain add` — by handing the pack to the writer.
+            # (And on the writer while an agent job runs: it is filed after.)
             queued_at, _ = bronze.submit_pack(ws, project_dir)
             result = _read_json(result_path)
             return IngestReport(
@@ -1351,14 +1473,26 @@ def ingest_research_project(
                 skipped_sources=0,
                 queued=True,
             )
+    intake = ws.text("intake", "sensitivity") if ws is not None else ""
     with _writer_lock(brain_dir):
-        report = _ingest_project(
-            project_dir, brain_dir, include_reports=include_reports
-        )
+        # Under the lock: one ingest per bundle at a time, so the entry is ours.
+        if intake:
+            _NEW_LABELS[brain_dir.resolve()] = intake
+        try:
+            report = _ingest_project(
+                project_dir, brain_dir, include_reports=include_reports
+            )
+        finally:
+            _NEW_LABELS.pop(brain_dir.resolve(), None)
     if ws is not None and ws.table("research").get("copy_packs") is True:
         # A pack the brain was built from is bronze: keep it with the
         # workspace, so the notes can always be rebuilt from what they cite.
-        bronze.mark_pack(ws, bronze.store_pack(ws, project_dir))
+        with outside_job(brain_dir) as free:
+            if free:
+                bronze.mark_pack(ws, bronze.store_pack(ws, project_dir))
+        if not free:
+            # An agent job began meanwhile: the copy arrives through the inbox.
+            bronze.submit_pack(ws, project_dir)
     return report
 
 
@@ -2073,6 +2207,8 @@ class NotesReport:
     # Updates the rewrite gate rejected (stale digest, large shrink, lost
     # history): the caller's write did NOT happen.
     refused: list[str] = field(default_factory=list)
+    # Pages raised to the label of a note they are built from.
+    raised: list[str] = field(default_factory=list)
 
 
 _DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -2347,7 +2483,10 @@ def _ingest_note_files(
     subjects_dir = brain_dir / NOTES_DIRNAME / SUBJECTS_DIRNAME
     records_dir = brain_dir / NOTES_DIRNAME / RECORDS_DIRNAME
     import_dirs = (imported_dir, subjects_dir, records_dir)
-    everything = _iter_notes(brain_dir)
+    everything = _iter_notes(brain_dir, with_forgotten=True)
+    owner = _owning_workspace(brain_dir)
+    intake = owner.text("intake", "sensitivity") if owner is not None else ""
+    gone = forgotten(brain_dir)
     elsewhere = {
         (note.meta.get("slug") or path.stem): path
         for path, note in everything
@@ -2489,6 +2628,10 @@ def _ingest_note_files(
         label = meta.get("sensitivity")
         if "sensitivity" not in meta and prior is not None:
             label = _typed_meta(prior.read_text(encoding="utf-8")).get("sensitivity")
+        if "sensitivity" not in meta and prior is None and intake:
+            # New, and its author named no label: the workspace's rule for new
+            # material applies to a page as it does to a capture.
+            label = intake
         if sensitivity_rank(label) >= len(SENSITIVITIES):
             warnings.append(
                 f"{path.name}: unknown sensitivity {label!r} is treated as "
@@ -2496,6 +2639,36 @@ def _ingest_note_files(
             )
         restricted[slug] = sensitivity_rank(label)
         derives[slug] = [_ref_slug(n) for n in _as_list(meta.get("derived_from"))]
+        was = (
+            _typed_meta(prior.read_text(encoding="utf-8")) if prior is not None else {}
+        )
+        before = [_ref_slug(n) for n in _as_list(was.get("derived_from"))]
+        # (What the page WAS built from counts too: an update that leaves a
+        # forgotten source out of its list is still a rewrite of that page.
+        # And it is remembered on the page, FORGOTTEN_SOURCES, because the
+        # next rewrite will not list that source at all.)
+        lost = sorted(
+            {
+                *(name for name in (*derives[slug], *before) if name in gone),
+                *(_ref_slug(n) for n in _as_list(was.get(FORGOTTEN_SOURCES))),
+            }
+        )
+        meta.pop(FORGOTTEN_SOURCES, None)  # brainkit's to say, never an author's
+        if lost:
+            meta[FORGOTTEN_SOURCES] = lost
+        if lost:
+            # Built from a note the owner asked to forget (and may have
+            # deleted): nothing is left to say the page may be read more
+            # widely, so it keeps the label it had, or gets the strictest.
+            held = (
+                sensitivity_rank(
+                    _typed_meta(prior.read_text(encoding="utf-8")).get("sensitivity")
+                )
+                if prior is not None
+                else -1
+            )
+            floor = held if held >= 0 else len(SENSITIVITIES) - 1
+            restricted[slug] = max(restricted[slug], floor)
     for _ in derives:  # a chain inside the batch settles in at most that many passes
         raised = False
         for slug, names in derives.items():
@@ -2510,6 +2683,11 @@ def _ingest_note_files(
     moved: list[Path] = []
     repin: list[Path] = []
     with _writer_lock(brain_dir):
+        # A new source note an import adds (a note with a `url`) is new
+        # material too. (Kept, not cleared: a research ingest may hold it.)
+        outer = _NEW_LABELS.get(brain_dir.resolve())
+        if intake and outer is None:
+            _NEW_LABELS[brain_dir.resolve()] = intake
         for path, meta, body, url, slug, prior in plan:
             topic_value = meta.get("topics") or meta.get("topic") or "imported"
             topics = _as_list(topic_value) or ["imported"]
@@ -2534,6 +2712,16 @@ def _ingest_note_files(
                         continue
                 if prior is not None:
                     meta["aliases"] = _union(meta.get("aliases"), [prior.stem])
+                if note_path.is_file():
+                    # An import never makes a source less private than it is:
+                    # that is the owner's to say (`brainkit label`).
+                    kept = parse_note(note_path.read_text(encoding="utf-8")).meta.get(
+                        "sensitivity", ""
+                    )
+                    if sensitivity_rank(kept) > sensitivity_rank(
+                        meta.get("sensitivity")
+                    ):
+                        meta["sensitivity"] = kept
                 won = _merge_source(
                     note_path,
                     body,
@@ -2643,7 +2831,12 @@ def _ingest_note_files(
         for stale in moved:
             if stale.is_file() and stale not in written:
                 _unlink(stale)
+        if outer is None:
+            _NEW_LABELS.pop(brain_dir.resolve(), None)
         _record_derivations(brain_dir, repin)
+        # A note filed again under a stricter label takes the pages built from
+        # it along, in or out of this batch, under this same lock.
+        lifted = raise_derived(brain_dir) if written else []
         build_index(brain_dir)
     return NotesReport(
         written=written,
@@ -2651,6 +2844,7 @@ def _ingest_note_files(
         warnings=warnings,
         impact=_impact(brain_dir, written),
         refused=refused,
+        raised=lifted,
     )
 
 
@@ -2693,6 +2887,102 @@ def read_ceiling() -> str:
     return _READ_CEILING[0]
 
 
+def raise_derived(brain_dir: Path) -> list[str]:
+    """Raise every page that is labelled below a note it was built from.
+
+    The gate settles a page's label when the page is written. A source that
+    becomes more private afterwards (the owner relabels it, or it arrives again
+    under a stricter label) must take the pages built from it along, or a
+    wider audience would go on reading its summary. Returns the ids raised.
+    """
+    notes = _iter_notes(brain_dir, with_forgotten=True)
+    rank = {
+        (note.meta.get("slug") or path.stem): sensitivity_rank(
+            note.meta.get("sensitivity")
+        )
+        for path, note in notes
+    }
+    derives = {
+        (note.meta.get("slug") or path.stem): [
+            _ref_slug(name) for name in _read_list(note.meta.get("derived_from", ""))
+        ]
+        for path, note in notes
+        if note.meta.get("derived_from")
+    }
+    raised: dict[str, int] = {}
+    for _ in derives:  # a chain settles in at most that many passes
+        moved = False
+        for slug, names in derives.items():
+            level = max([rank[slug], *(rank.get(name, -1) for name in names)])
+            if level > rank[slug]:
+                rank[slug] = raised[slug] = level
+                moved = True
+        if not moved:
+            break
+    if not raised:
+        return []
+    with _writer_lock(brain_dir):
+        for path, note in notes:
+            slug = note.meta.get("slug") or path.stem
+            if slug not in raised:
+                continue
+            label = SENSITIVITIES[min(raised[slug], len(SENSITIVITIES) - 1)]
+            text = path.read_text(encoding="utf-8")
+            line = f'sensitivity: "{label}"\n'
+            head, fence, rest = text.partition("\n---\n")
+            if _LABEL_LINE.search(head + "\n"):
+                head = _LABEL_LINE.sub(line, head + "\n", count=1).rstrip("\n")
+            else:
+                head = head.replace("---\n", f"---\n{line}", 1)
+            _atomic_write(path, f"{head}{fence}{rest}")
+    return sorted(raised)
+
+
+_LABEL_LINE = re.compile(r"^sensitivity:.*\n", re.MULTILINE)
+
+
+def _web_link(note: Note) -> str:
+    """Where a captured web page came from: a record's ``link`` when it is a
+    web address, so a remembered page is cited as the page."""
+    link = note.meta.get("link", "")
+    return link if link.startswith(("https://", "http://")) else ""
+
+
+FORGOTTEN_FILENAME = "forgotten.json"
+# On a page: the forgotten notes it was once built from. While it names any,
+# the page cannot be labelled more widely than it is.
+FORGOTTEN_SOURCES = "forgotten_sources"
+
+
+def forgotten(brain_dir: Path) -> frozenset[str]:
+    """Ids of the notes the owner asked this workspace to forget.
+
+    Every machine keeps its own list under ``state/<machine>/`` (it travels
+    with sync, and needs no writer to be reachable); the latest word on an id
+    wins. A forgotten note does not exist for any reader, on any machine that
+    has the list, whether or not its bytes were purged yet. A bare bundle
+    forgets nothing.
+    """
+    from brainkit import workspace
+
+    root = workspace.find_root(brain_dir.resolve().parent)
+    if root is None:
+        return frozenset()
+    latest: dict[str, tuple[str, bool]] = {}
+    for path in sorted(root.glob(f"{workspace.STATE_DIRNAME}/*/{FORGOTTEN_FILENAME}")):
+        try:
+            rows = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for slug, row in rows.items() if isinstance(rows, dict) else ():
+            if not isinstance(row, dict):
+                continue
+            said = (str(row.get("at") or ""), row.get("forgotten") is not False)
+            if slug not in latest or said[0] >= latest[slug][0]:
+                latest[slug] = said
+    return frozenset(slug for slug, (_at, gone) in latest.items() if gone)
+
+
 def _within_ceiling(note: Note) -> bool:
     ceiling = _READ_CEILING[0]
     return not ceiling or sensitivity_rank(
@@ -2700,8 +2990,15 @@ def _within_ceiling(note: Note) -> bool:
     ) <= sensitivity_rank(ceiling)
 
 
-def _iter_notes(brain_dir: Path) -> list[tuple[Path, Note]]:
+def _iter_notes(
+    brain_dir: Path, *, with_forgotten: bool = False
+) -> list[tuple[Path, Note]]:
     """Every concept document in the brain.
+
+    ``with_forgotten`` is for the checks that protect an audience (what a page
+    inherits its label from, what may not be quoted into a target): a note the
+    owner asked to forget is hidden from readers, and still as private as it
+    was.
 
     ``index.md`` and ``log.md`` are OKF §3.1 reserved filenames — directory
     listings and history, not knowledge — so they are excluded at the one
@@ -2724,6 +3021,13 @@ def _iter_notes(brain_dir: Path) -> list[tuple[Path, Note]]:
     ]
     if _READ_CEILING[0]:
         found = [(path, note) for path, note in found if _within_ceiling(note)]
+    gone = frozenset() if with_forgotten else forgotten(brain_dir)
+    if gone:
+        found = [
+            (path, note)
+            for path, note in found
+            if (note.meta.get("slug") or path.stem) not in gone
+        ]
     return found
 
 
@@ -3759,7 +4063,7 @@ def search(
                 path=doc.path,
                 title=note.title or doc.path.stem,
                 score=score,
-                url=note.meta.get("url", ""),
+                url=note.meta.get("url", "") or _web_link(note),
                 snippet=_snippet(note.body, terms),
                 section=(found := best_section(_own_body(note), terms))[0],
                 excerpt=found[1],
@@ -5287,7 +5591,12 @@ def verify(brain_dir: Path, ref: str, quote: str) -> dict[str, object]:
     slug = alias.get(ref, ref)
     if slug not in notes:
         slug = next(
-            (s for s, (_p, n) in notes.items() if n.meta.get("url", "") == ref), ""
+            (
+                s
+                for s, (_p, n) in notes.items()
+                if ref in (n.meta.get("url", ""), _web_link(n))
+            ),
+            "",
         )
     if not slug:
         raise KeyError(f"no note or url {ref!r} in {brain_dir}")

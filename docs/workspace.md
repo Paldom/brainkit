@@ -75,6 +75,48 @@ brain (see [Start one](#start-one)).
 
 ## Start one
 
+The short way is one command, and it is the one an agent runs when you say "set
+up a brain for this project":
+
+```bash
+cd ~/git/api
+brainkit setup                       # name = the folder's; or: brainkit setup acme
+```
+
+It creates the workspace beside the code (`~/brains/api`, never inside a
+repository), links this repository to it on this machine, creates a `drop/`
+folder, and installs the background timer. In a workspace it creates, new
+material is private (`[intake] sensitivity = "restricted"`) and page drafting is
+on, with drafts waiting for your approval. It is safe to run again, takes
+`--repo PATH` for every repository of the project, and `--no-timer` to leave the
+scheduler alone.
+
+On a second machine, join the workspace that exists, do not create another:
+
+```bash
+brainkit setup acme --join mini.tailnet.ts.net:brains/acme
+```
+
+`--join` copies the profile from the other machine (so both agree who the writer
+is), records where the peer is in this machine's `.brainkit/local.toml`, and
+syncs.
+
+`setup` refuses when going on would need your decision:
+
+- the repository's own instructions point at a workspace that is not on this
+  machine (creating one here would be a second, separate brain: use `--join`);
+- a workspace with the folder's name already exists and this repository is not
+  linked to it (say `brainkit setup <that name>` if it is the same project, or
+  give this one a name of its own);
+- the repository has a `brain/` of its own (move it to become the workspace's
+  brain first, or the repository would start answering from an empty one);
+- the workspace would land inside a Git checkout.
+
+Nothing can tell that a project already has a brain on a machine this one has
+never heard of. When you set up a second machine, join.
+
+The long way, piece by piece:
+
 ```bash
 brainkit init ~/brains/acme          # profile, RULES.md, an empty bundle, raw/
 cd ~/brains/acme
@@ -88,7 +130,8 @@ Edit `RULES.md` first: what the project is, what must never be ingested, how
 sensitive things are. Every agent job reads it, and only you change it.
 
 Inside the workspace, every command finds it by walking up from the current
-directory. From anywhere else, name it:
+directory; inside a repository linked to it (`[repos.*]`, which `setup` writes),
+by that link. From anywhere else, name it:
 
 ```bash
 brainkit --workspace acme context "what did we promise about SSO"
@@ -116,6 +159,43 @@ brainkit --workspace acme pointer --write ~/git/api/AGENTS.md
 
 ## Getting material in
 
+### The drop folder
+
+Put a file in `<workspace>/drop/` and it is in the brain within minutes. Nothing
+is typed: the `links` job, which runs on every machine, takes each file that is
+new or changed once it has stopped changing (a minute for a file, five for a run
+folder).
+
+```text
+drop/
+├── kickoff.vtt              a private record: drop:<machine>/kickoff.vtt
+├── notion-export/…          a whole folder; each file keeps its path
+├── 20261201_pricing/        a researchkit run (it holds result.json): ingested as research
+├── public/press-release.md  a top-level folder named after a label sets it
+└── whiteboard.jpg           kept, and listed as waiting for a description
+```
+
+- **The folder is yours.** Files stay where you put them. Editing one files a
+  new revision; deleting one removes nothing from the brain (`brainkit forget`
+  does that).
+- **Private by default.** A dropped file is labelled `[intake] sensitivity`, or
+  `restricted` when the profile names none. `drop/public/`, `drop/client/`,
+  `drop/internal/` and `drop/restricted/` label what is put in them.
+- **Each machine has its own.** `drop/` is not synced and never committed. What
+  is taken from it travels as every capture does: on a mirror it is queued for
+  the writer.
+- **What is never taken:** hidden files, symbolic links, dependency folders,
+  files named like credentials, files whose text looks like it holds one, files
+  over `[drop] max_mb` (50), a run folder that holds a credential file or sits
+  in a label folder, and a run folder named like a run the brain already holds.
+  `brainkit drop` runs the scan now and names what it left out.
+- **Your label wins.** Once you relabel a dropped file's record, later edits of
+  the file keep that label, whatever folder it is in.
+- **What cannot be read** (a picture, a recording, a PDF with no `pdftotext`) is
+  still kept. `brainkit brief` and the session-start pointer list it, and an
+  agent can describe or transcribe it into `<its id>.description.md` in the same
+  channel.
+
 ### By hand
 
 ```bash
@@ -124,6 +204,20 @@ brainkit capture kickoff-transcript.vtt --channel meeting \
 brainkit capture --stdin --name thread.json --channel slack --id C123/1730712000.0001 < thread.json
 brainkit context "who owns the cut-over date"
 ```
+
+`capture` takes files, a whole folder (each file is named by its path in it), or
+stdin. A web page is captured with its address, so answers cite the page:
+
+```bash
+brainkit capture pricing.md --channel web --id https://example.com/pricing \
+    --url https://example.com/pricing --occurred 2026-12-01
+```
+
+brainkit never fetches anything: whoever captures a page (you, or an agent told
+to "remember this page") saves its text first. With no `--sensitivity`, a
+capture gets `[intake] sensitivity`, or `internal` when the profile names none.
+A payload that looks like it holds a credential is left out unless you pass
+`--allow-secrets`.
 
 `capture` stores the bytes verbatim in `raw/` with an envelope (channel, id,
 revision, when it happened, who was there, sensitivity), then files a record
@@ -146,6 +240,35 @@ brainkit tombstone slack C123/1730712000.0001 --undo
 
 A tombstoned record stays as history and is hidden from answers.
 
+### Forgetting, and saying how private something is
+
+```bash
+brainkit forget meeting-kickoff-5fdfe4ad     # hidden from every reader, now
+brainkit forget meeting-kickoff-5fdfe4ad --undo
+brainkit forget                              # what is forgotten but not deleted
+brainkit forget --purge                      # what would be deleted for good
+brainkit forget --purge --yes                # delete it (on the writer)
+brainkit label meeting-kickoff-5fdfe4ad client
+```
+
+`forget` works on any note, by id or as `channel:id`, and takes what is filed
+under it along (a research run's report sections). It writes this machine's
+list, `state/<machine>/forgotten.json`, which every read path honours at once
+and which travels with sync, so it needs no writer to be reachable; the latest
+word on an id wins. `--purge --yes` then deletes each forgotten note, the
+original a record was filed from, and a forgotten run's pack. A forgotten id
+stays on the list, so the same thing arriving again stays hidden. What purge
+cannot reach, it says: Git history, other machines' copies until they sync,
+session transcripts on other machines, and a file still sitting in `drop/`.
+
+`label` changes one note's sensitivity. A record's label lives with its
+original, so relabelling is a new observation of the same bytes; a page carries
+its own. A page cannot go below the notes it was built from (relabel those
+first), and a note that becomes more private takes the pages built from it
+along. Only the writer relabels and purges, because its copy is the current one:
+from a mirror both are carried out on the writer over ssh, and a purge deletes
+exactly the notes you were shown.
+
 ### Research
 
 ```bash
@@ -153,7 +276,10 @@ brainkit ingest ~/git/researchkit/projects/<run>     # or: researchkit "topic" -
 ```
 
 Many runs into one brain is the normal case. Each pack is also copied into
-`raw/research/`, so the notes can always be rebuilt from what they cite.
+`raw/research/`, so the notes can always be rebuilt from what they cite. A run
+folder put in `drop/` is ingested the same way. With `[intake] sensitivity` set,
+every note a run adds gets that label; a label you change later
+(`brainkit label`) survives a re-ingest.
 
 ### Compiled pages
 
@@ -254,6 +380,16 @@ one of its mapped repositories is then copied, as it grows, to
 Sessions started anywhere else are ignored. Claude Code deletes its own copies
 after `cleanupPeriodDays` (30 by default); the workspace copy stays.
 
+A finished session (ended, or quiet for an hour) is also filed as a record, so
+"what did we decide on Tuesday" is a search. The record is rendered from the
+transcript by `normalize`, with no model: what was said, each tool call and what
+came back, cut short. Thinking is left out, and so is anything that looks like a
+credential, and so is what brainkit itself returned. It is always `restricted`,
+stays out of Git as every record does, and is not used for page drafting unless
+you set `[sessions] compile = true`. It is on in a workspace `setup` made
+(`[sessions] records = true`) and off elsewhere until you set it. A session you
+`forget` is not captured again.
+
 ```bash
 brainkit session list
 brainkit session resume            # the most recent one
@@ -345,7 +481,7 @@ Schedules live in the profile, so changing one needs no reinstall:
 | ----------- | -------------- | ------- | ----------------------------------------------------------- |
 | `sync`      | every 5 min    | all     | mirror: sync; writer: admit inboxes, commit if Git is on    |
 | `sessions`  | every 15 min   | all     | capture sessions the hooks missed                           |
-| `links`     | every 15 min   | all     | each machine follows the links assigned to it               |
+| `links`     | every 5 min    | all     | each machine follows its links and takes its drop folder    |
 | `normalize` | every 10 min   | writer  | admit inboxes, file records, ingest new packs               |
 | `pull`      | 18:00, **off** | writer  | an agent saves what is new in each source                   |
 | `compile`   | 19:00, **off** | writer  | an agent proposes page updates from new records             |
@@ -376,6 +512,11 @@ agent CLI's login lives in your keychain). On Linux run
 `loginctl enable-linger $USER` so jobs survive logout.
 
 ## Agent jobs: pull, compile, dream
+
+While an agent job's agent runs, nothing else writes the brain or `raw/`:
+whatever changed there in that time is taken for the agent's doing and undone. A
+capture, a dropped file or a research run that arrives meanwhile waits in the
+inbox and is filed when the job ends; a page write is refused as busy.
 
 brainkit makes no model calls. These three jobs launch an agent CLI you are
 logged into (`[agent] command`, by default
@@ -916,6 +1057,16 @@ researchkit keeps producing research packs; brainkit owns where brains live.
 - `brainkit research` calls researchkit with `--brain <workspace>`, on a
   schedule or on request (see
   [Research on a schedule](#research-on-a-schedule)).
+- researchkit's web UI offers every registered workspace in its brain picker,
+  starts on the one used last, and has "None" to keep a run out. A finished run
+  can be saved into a brain from its result page.
+
+**Without researchkit** everything else works. `brainkit research run` then
+changes nothing and exits 3, the scheduled research step is skipped, and
+`doctor` reports the tool as optional. An agent asked to research searches the
+web itself, captures each page it relied on (`--channel web`, the address as id
+and `--url`) and captures its cited summary; the pages are then cited like any
+source.
 
 ## Limits
 
@@ -939,10 +1090,18 @@ researchkit keeps producing research packs; brainkit owns where brains live.
   never captured twice, but a connector that renders the same thread differently
   on two pulls produces two revisions.
 - **Transcripts hold whatever was on screen**, including secrets a tool printed.
-  They stay out of Git and are copied only to your own machines.
+  They stay out of Git and are copied only to your own machines. The searchable
+  record of a session leaves out what matches a known credential pattern; an
+  ordinary password in a tool's output is not recognised.
+- **Forgetting hides; only purge deletes.** A forgotten note is invisible to
+  every brainkit read, but its file is on disk until `forget --purge --yes`, and
+  Git history keeps a committed page after that.
+- **The MCP server's `capture` trusts the agent that calls it.** It can only add
+  a private record, never edit or publish, but a page that tells an agent to
+  "remember" something can get that text filed. It arrives labelled with its
+  source, and `forget` removes it.
 - **One writer.** Moving the writer role is a manual profile edit on the writer
   followed by a sync everywhere.
 - **Session capture and resume are Claude Code only** for now, and depend on
-  where Claude Code keeps transcripts.
-- **Deleting for good** (`purge`) is not built: a tombstone hides, it does not
-  erase.
+  where Claude Code keeps transcripts. Sessions in Codex, Gemini, Grok or Kimi
+  are not captured; what you ask those agents to remember is.

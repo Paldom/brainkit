@@ -58,6 +58,7 @@ RULES_FILENAME = "RULES.md"
 RAW_DIRNAME = "raw"
 SESSIONS_DIRNAME = "sessions"
 INBOX_DIRNAME = "inbox"
+DROP_DIRNAME = "drop"
 DREAMS_DIRNAME = "dreams"
 STATE_DIRNAME = "state"
 EVAL_DIRNAME = "eval"
@@ -76,6 +77,8 @@ UNTRACKED = (
     STATE_DIRNAME,
     DREAMS_DIRNAME,
     LOCAL_DIRNAME,
+    # The owner's own files, on this machine: what is taken from them is in raw/.
+    DROP_DIRNAME,
 )
 # Record notes are verbatim private text rebuilt from ``raw/`` on demand, so
 # they stay out of Git too (relative to the bundle directory).
@@ -118,6 +121,9 @@ AUDIENCES = ("public", "client", "internal", "restricted")
 _TARGET_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 # A link's name is the channel its files are captured under.
 _LINK_NAME = _TARGET_NAME
+# Channels brainkit itself files records under: no link or source may be
+# called so, or its items would pass for brainkit's own.
+RESERVED_CHANNELS = ("research", "drop", "sessions")
 
 Config = dict[str, object]
 
@@ -135,7 +141,18 @@ BUILTINS: Config = {
         # remote that is confirmed private, unless the owner says otherwise.
         "visibility": "private",
     },
-    "sessions": {"capture": True},
+    # `records`: a finished session is also filed as a searchable, restricted
+    # record (`brainkit setup` turns it on). `compile`: whether page drafting
+    # may read those records.
+    "sessions": {"capture": True, "records": False, "compile": False},
+    # How private new material is until someone relabels it: what `capture`
+    # files without a label, and every note a research run adds. Empty keeps
+    # the old defaults (captures "internal", research notes unlabelled).
+    # `brainkit setup` writes "restricted".
+    "intake": {"sensitivity": ""},
+    # Files the owner puts in <workspace>/drop/ (always labelled: "restricted"
+    # when [intake] names nothing).
+    "drop": {"max_mb": 50},
     "agent": {
         "command": ["claude", "-p", "--permission-mode", "dontAsk"],
         "timeout_minutes": 60,
@@ -225,7 +242,8 @@ BUILTINS: Config = {
         "sync": {"run": "sync", "every": "5m", "on": "all"},
         "sessions": {"run": "sessions", "every": "15m", "on": "all"},
         # Every machine runs it; each follows only the links assigned to it.
-        "links": {"run": "links", "every": "15m", "on": "all"},
+        # It also takes what is new in this machine's drop folder.
+        "links": {"run": "links", "every": "5m", "on": "all"},
         "normalize": {"run": "normalize", "every": "10m", "on": "writer"},
         "pull": {"run": "pull", "at": "18:00", "on": "writer", "enabled": False},
         "compile": {"run": "compile", "at": "19:00", "on": "writer", "enabled": False},
@@ -642,6 +660,13 @@ def _problems(ws: Workspace) -> list[str]:
     for name, entry in ws.table("sources").items():
         if not (isinstance(entry, Mapping) and isinstance(entry.get("kind"), str)):
             out.append(f'[sources.{name}]: needs kind = "<connector>"')
+        if name in RESERVED_CHANNELS:
+            out.append(
+                f"[sources.{name}]: brainkit files its own records under that "
+                "name; call the source something else"
+            )
+    if ws.text("intake", "sensitivity") not in ("", *AUDIENCES):
+        out.append(f"[intake] sensitivity: expected one of {', '.join(AUDIENCES)}")
     if ws.text("refresh", "mode") not in REFRESH_MODES:
         out.append('[refresh] mode: expected "plan" or "apply"')
     steps = ws.table("refresh").get("steps")
@@ -670,10 +695,11 @@ def _link_problems(ws: Workspace) -> list[str]:
         if not isinstance(entry, Mapping):
             out.append(f"{where}: expected a table")
             continue
-        if not _LINK_NAME.match(name) or name == "research":
+        if not _LINK_NAME.match(name) or name in RESERVED_CHANNELS:
             out.append(
                 f"{where}: name it with lowercase letters, digits, '-' or '_' "
-                "(and not 'research')"
+                f"(and not {', '.join(RESERVED_CHANNELS)}: brainkit files its "
+                "own records under those)"
             )
         if name in ws.table("sources"):
             out.append(f"{where}: a source has the same name; they would share records")

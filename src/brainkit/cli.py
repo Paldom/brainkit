@@ -19,6 +19,7 @@ workspace's own, and the workspace commands in :mod:`brainkit.wscli` apply.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import math
@@ -27,7 +28,7 @@ import re
 import sys
 from pathlib import Path
 
-from brainkit import __version__, agentjob, workspace, wscli
+from brainkit import __version__, agentjob, sessions, workspace, wscli
 from brainkit.brain import (
     _TITLE_CHARS,
     NOTES_DIRNAME,
@@ -410,6 +411,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="Append the snippet to FILE unless its marker is already present",
     )
+    pointer.add_argument(
+        "--hook",
+        action="store_true",
+        help=(
+            "For a session-start hook: print nothing where no brain is linked, "
+            "and add what is waiting for the owner"
+        ),
+    )
     check = sub.add_parser(
         "lint",
         help=(
@@ -625,13 +634,28 @@ def _fail(args: argparse.Namespace, error: Exception) -> int:
     return 1
 
 
+def _here(args: argparse.Namespace) -> Path:
+    """The folder a command is about. For what an agent harness starts by
+    itself (the MCP server, the session-start pointer) that is the project it
+    was opened in, which it names in ``$CLAUDE_PROJECT_DIR``: such a process is
+    not promised to start in the project's folder."""
+    started_by_harness = args.command == "mcp" or (
+        args.command == "pointer" and getattr(args, "hook", False)
+    )
+    project = os.environ.get("CLAUDE_PROJECT_DIR", "") if started_by_harness else ""
+    return Path(project) if project and Path(project).is_dir() else Path.cwd()
+
+
 def _context(args: argparse.Namespace) -> tuple[Path, workspace.Workspace | None]:
     """The bundle a command acts on, and the workspace around it (if any).
 
     An explicit ``--brain`` wins, then ``--workspace`` / ``$BRAINKIT_WORKSPACE``,
-    then ``$BRAINKIT_DIR``, then the nearest workspace above the cwd, then
-    ``./brain`` — so everything that worked before a workspace existed still
-    resolves the same way.
+    then ``$BRAINKIT_DIR``, then the nearest workspace above the cwd, then the
+    registered workspace this folder is a mapped repository of (an agent
+    working in the project's code finds the project's brain, even when the
+    repository has a ``brain/`` folder of its own), then ``./brain`` — so
+    everything that worked before a workspace existed still resolves the same
+    way.
     """
     if args.brain:
         bundle = Path(args.brain)
@@ -643,11 +667,15 @@ def _context(args: argparse.Namespace) -> tuple[Path, workspace.Workspace | None
     env = os.environ.get("BRAINKIT_DIR", "")
     if env:
         return Path(env), workspace.for_bundle(Path(env))
-    root = workspace.find_root(Path.cwd())
+    here = _here(args)
+    root = workspace.find_root(here)
     if root is not None:
         ws = workspace.load(root)
         return ws.bundle, ws
-    return Path("brain"), None
+    linked = sessions.locate(here)
+    if linked is not None:
+        return linked.ws.bundle, linked.ws
+    return (here / "brain" if here != Path.cwd() else Path("brain")), None
 
 
 def _ceiling(args: argparse.Namespace) -> str:
@@ -792,6 +820,18 @@ def _bundle_command(
         return 0
 
     if args.command == "pointer":
+        if args.hook and ws is None:
+            if (brain_dir / NOTES_DIRNAME).is_dir():
+                # A bare bundle in the project: where it really is.
+                print(_pointer_snippet(str(brain_dir)), end="")
+            return 0  # else nothing is linked here: say nothing, in every session
+        if args.hook and ws is not None:
+            print(wscli.pointer(ws), end="", flush=True)
+            # The pointer is what a session needs; what is waiting is extra,
+            # and nothing wrong in the workspace may cost a session its pointer.
+            with contextlib.suppress(Exception):
+                print(wscli.waiting(ws), end="")
+            return 0
         # In a workspace the pointer names it, so it works from any repository
         # of the project; a bare bundle keeps its (relative) path as given.
         snippet = (
@@ -827,7 +867,6 @@ def _bundle_command(
         "eval",
         "read",
         "verify",
-        "mcp",
         "export",
         "vectors",
     ):
@@ -1071,7 +1110,7 @@ def _bundle_command(
     if args.command == "mcp":
         from brainkit.mcp import serve
 
-        serve(brain_dir)
+        serve(brain_dir, ws=ws)
         return 0
 
     if args.command == "verify":

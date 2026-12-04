@@ -595,7 +595,8 @@ def leaks(ws: Workspace, target: Target, added: str) -> list[str]:
     ceiling = sensitivity_rank(target.audience)
     return [
         path.stem
-        for path, note in _iter_notes(ws.bundle)
+        # A forgotten note is hidden from readers and still may not be quoted.
+        for path, note in _iter_notes(ws.bundle, with_forgotten=True)
         if sensitivity_rank(note.meta.get("sensitivity")) > ceiling
         and mine & _shingles(note.body)
     ]

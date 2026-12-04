@@ -59,6 +59,7 @@ from brainkit.brain import (
     _typed_meta,
     build_index,
     forgotten,
+    hidden,
     in_job_window,
     ingest_notes,
     ingest_research_project,
@@ -1157,7 +1158,7 @@ def settle_forgotten(ws: Workspace) -> bool:
     were last built (writer): an index must not go on listing a note the owner
     asked to forget, wherever the request was made. True when it rebuilt."""
     _require_writer(ws, "rebuilding the index")
-    gone = sorted(forgotten(ws.bundle))
+    gone = sorted(hidden(ws.bundle))  # what an index must not list
     stamp = ws.local / "forgotten.seen"
     try:
         seen = json.loads(stamp.read_text(encoding="utf-8"))

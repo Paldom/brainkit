@@ -651,6 +651,7 @@ class TestForget:
         time.sleep(1.1)
         assert curate.forget(ws, ["notes"]) == ["notes"]
         assert search(ws.bundle, "zebra") == [] and curate.waiting(ws) == ["notes"]
+        assert bronze.settle_forgotten(ws)  # and the indexes follow
 
     def test_undoing_brings_the_former_ids_back_too(self, ws: Workspace) -> None:
         plain = ws.bundle / "notes" / "imported" / "january.md"

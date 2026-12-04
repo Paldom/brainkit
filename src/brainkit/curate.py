@@ -136,11 +136,14 @@ def forget(
     files = _files(ws)
     rows = _own(ws)
     gone = forgotten(ws.bundle)
+    # (A note's own row is judged by what is hidden: a note that took the id a
+    # forgotten note used to have is not forgotten, and can be.)
+    own = hidden(ws.bundle)
     changed: list[str] = []
     touched = False
     for ref in refs:
         for slug in _family(resolve(ws, ref, files), files):
-            if (slug in gone) == undo:
+            if (slug in own) == undo:
                 rows[slug] = {"at": _now(), "forgotten": not undo, "reason": reason}
                 changed.append(slug)
             # Its former ids go with it (and come back with it): a page may
@@ -393,7 +396,9 @@ def label(ws: Workspace, ref: str, level: str) -> str:
                 )
             return _relabelled(ws, slug, level, report.raised)
         raise CurateError(f"{slug}: its original is not in raw/, so it keeps its label")
-    gone = forgotten(ws.bundle)
+    # The forgotten notes, and the ids forgotten notes used to have, unless a
+    # note on file has such an id now (that is another note).
+    gone = hidden(ws.bundle) | (forgotten(ws.bundle) - set(files))
     # (Also the former ids of a forgotten note that is still on file, for a
     # list written before former ids were recorded.)
     gone |= {old for held in gone & set(files) for old in _former_ids(files, held)}

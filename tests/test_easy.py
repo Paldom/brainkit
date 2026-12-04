@@ -640,8 +640,17 @@ class TestForget:
         (folder / "notes.md").write_text('---\ntitle: "Notes"\n---\n\nA zebra page.\n')
         assert search(ws.bundle, "zebra")  # visible: it has that id now
         assert curate.waiting(ws) == ["notes-2026"]
+        # A page built from it is built from an ordinary note.
+        (folder / "about.md").write_text(
+            '---\ntitle: "About"\nsensitivity: "internal"\nderived_from: ["notes"]\n---\n\nx\n'
+        )
+        assert curate.label(ws, "about", "public") == "about is now public"
         curate.purge(ws)
         assert (folder / "notes.md").is_file()
+        # And it can be forgotten in its own right.
+        time.sleep(1.1)
+        assert curate.forget(ws, ["notes"]) == ["notes"]
+        assert search(ws.bundle, "zebra") == [] and curate.waiting(ws) == ["notes"]
 
     def test_undoing_brings_the_former_ids_back_too(self, ws: Workspace) -> None:
         plain = ws.bundle / "notes" / "imported" / "january.md"

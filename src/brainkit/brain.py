@@ -2486,7 +2486,10 @@ def _ingest_note_files(
     everything = _iter_notes(brain_dir, with_forgotten=True)
     owner = _owning_workspace(brain_dir)
     intake = owner.text("intake", "sensitivity") if owner is not None else ""
-    gone = forgotten(brain_dir)
+    # The forgotten notes, and the ids forgotten notes used to have. Not such
+    # an id when a note on file has it now: that is another note.
+    here = {(n.meta.get("slug") or p.stem) for p, n in everything}
+    gone = hidden(brain_dir) | (forgotten(brain_dir) - here)
     # A forgotten note is also forgotten under the ids it used to have: a page
     # may still cite it by one of those.
     # (Recorded under the note's CURRENT id, `former`, which is the one an
@@ -2678,6 +2681,12 @@ def _ingest_note_files(
                     if name in gone
                 ),
                 *(name for name in remembered if name not in back),
+                # (What the import itself states counts only while it is true.)
+                *(
+                    former.get(name, name)
+                    for name in map(_ref_slug, _as_list(meta.get(FORGOTTEN_SOURCES)))
+                    if name in gone
+                ),
             }
         )
         meta.pop(FORGOTTEN_SOURCES, None)  # brainkit's to say, never an author's

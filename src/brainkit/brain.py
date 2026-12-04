@@ -2733,11 +2733,13 @@ def _ingest_note_files(
                         _ref_slug(name)
                         for earlier in (note_path, prior)
                         if earlier is not None and earlier.is_file()
+                        for field in (FORGOTTEN_SOURCES, "derived_from")
                         for name in _as_list(
-                            _typed_meta(earlier.read_text(encoding="utf-8")).get(
-                                FORGOTTEN_SOURCES
-                            )
+                            _typed_meta(earlier.read_text(encoding="utf-8")).get(field)
                         )
+                        # (All it remembered; of what it was built from, what
+                        # is forgotten now.)
+                        if field == FORGOTTEN_SOURCES or _ref_slug(name) in gone
                     }
                 )
                 if recorded:

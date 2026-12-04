@@ -689,6 +689,45 @@ class TestForget:
         curate.forget(ws, ["january"], undo=True)
         assert curate.label(ws, filed.stem, "public") == f"{filed.stem} is now public"
 
+    def test_a_note_filed_again_without_its_old_ids_is_undone_with_them(
+        self, ws: Workspace
+    ) -> None:
+        plain = ws.bundle / "notes" / "imported" / "january.md"
+        plain.parent.mkdir(parents=True, exist_ok=True)
+        plain.write_text('---\ntitle: "January"\naliases: ["jan"]\n---\n\nText.\n')
+        curate.forget(ws, ["january"])
+        curate.purge(ws)
+        plain.write_text('---\ntitle: "January"\n---\n\nText.\n')  # no aliases now
+        time.sleep(1.1)
+        curate.forget(ws, ["january"], undo=True)
+        assert forgotten(ws.bundle) == frozenset()
+
+    def test_what_a_note_on_file_says_wins_over_an_old_list_row(
+        self, ws: Workspace, tmp_path: Path
+    ) -> None:
+        second = keep(ws, "Security approved it.", external_id="review")
+        folder = ws.bundle / "notes" / "imported"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "january.md").write_text(
+            '---\ntitle: "January"\naliases: ["jan"]\n---\n\nText.\n'
+        )
+        curate.forget(ws, ["january"])
+        curate.purge(ws)
+        # Another note has that id as a former id now, and is forgotten too.
+        (folder / "winter.md").write_text(
+            '---\ntitle: "Winter"\naliases: ["jan"]\n---\n\nText.\n'
+        )
+        time.sleep(1.1)
+        curate.forget(ws, ["winter"])
+        page = tmp_path / "summary.md"
+        page.write_text(
+            f'---\ntitle: "Summary"\ntype: "subject"\nsensitivity: "public"\n'
+            f'derived_from: ["jan", "{second}"]\n---\n\nA summary.\n'
+        )
+        ingest_notes(page, ws.bundle, namespace="gold")
+        (filed,) = notes_in(ws.bundle / "notes" / "subjects")
+        assert 'forgotten_sources: ["winter"]' in filed.read_text("utf-8")
+
     def test_a_damaged_list_forgets_nothing(self, ws: Workspace) -> None:
         slug = keep(ws)
         ws.state.mkdir(parents=True, exist_ok=True)

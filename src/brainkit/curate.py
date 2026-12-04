@@ -34,6 +34,7 @@ from brainkit.brain import (
     SENSITIVITIES,
     TOPICS_DIRNAME,
     _atomic_write,
+    _forgotten_rows,
     _read_list,
     _ref_slug,
     _writer_lock,
@@ -150,7 +151,14 @@ def forget(
             # still cite it by one, and after a purge nothing else would say
             # that id was this note. Never an id another note has now. (Also
             # for a note forgotten before former ids were recorded.)
-            for old in _former_ids(files, slug):
+            # (And the ids the list itself says were this note's: a note
+            # filed again after a purge no longer names them.)
+            listed = [
+                old
+                for old, (_gone, of) in _forgotten_rows(ws.bundle).items()
+                if of == slug and old not in files
+            ]
+            for old in dict.fromkeys([*_former_ids(files, slug), *listed]):
                 if old in own:
                     continue  # forgotten in its own right: not this note's to undo
                 if (old in gone) == undo:

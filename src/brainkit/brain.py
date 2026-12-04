@@ -2501,11 +2501,12 @@ def _ingest_note_files(
         ).items()
         if now in gone
     }
-    # (After a purge no note on file says whose id it was: the list does.)
+    # (After a purge no note on file says whose id it was: the list does.
+    # What a note on file says wins: the list may be out of date.)
     former |= {
         old: now
         for old, (lost, now) in _forgotten_rows(brain_dir).items()
-        if lost and now and old not in here
+        if lost and now and old not in here and old not in former
     }
     gone |= set(former)
     undone = released(brain_dir)

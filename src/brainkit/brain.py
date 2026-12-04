@@ -2487,6 +2487,15 @@ def _ingest_note_files(
     owner = _owning_workspace(brain_dir)
     intake = owner.text("intake", "sensitivity") if owner is not None else ""
     gone = forgotten(brain_dir)
+    # A forgotten note is also forgotten under the ids it used to have: a page
+    # may still cite it by one of those.
+    gone |= {
+        old
+        for old, now in _alias_map(
+            {(n.meta.get("slug") or p.stem): (p, n) for p, n in everything}
+        ).items()
+        if now in gone
+    }
     undone = released(brain_dir)
     elsewhere = {
         (note.meta.get("slug") or path.stem): path

@@ -628,7 +628,16 @@ def _forget(args: argparse.Namespace, ws: Workspace) -> int:
                 # This machine's own transcripts, once the writer has purged
                 # and BEFORE the sync that follows, which would send them back.
                 curate.forget_sessions_here(ws, waiting)
-                sync.sync(ws)
+                try:
+                    told = sync.sync(ws)
+                except sync.SyncError as e:
+                    _warn(f"purged on {ws.writer}; this copy is not refreshed yet: {e}")
+                else:
+                    if told.skipped:
+                        _warn(
+                            f"purged on {ws.writer}; this copy is not refreshed "
+                            f"yet: {told.skipped}"
+                        )
             return code
         for line in curate.purge(ws, waiting):
             _say(line)

@@ -2647,15 +2647,19 @@ def _ingest_note_files(
         # forgotten source out of its list is still a rewrite of that page.
         # And it is remembered on the page, FORGOTTEN_SOURCES, because the
         # next rewrite will not list that source at all.)
+        remembered = [_ref_slug(n) for n in _as_list(was.get(FORGOTTEN_SOURCES))]
+        # A remembered source is released only when it is back for good: not
+        # forgotten, and its note on file. Then it is an ordinary source again
+        # and its own label applies. Deleted, or not known here (a bare copy
+        # of the bundle has no list), it stays remembered.
+        back = [n for n in remembered if n not in gone and n in restricted]
+        derives[slug] += [n for n in back if n not in derives[slug]]
+        if back:
+            meta["derived_from"] = derives[slug]
         lost = sorted(
             {
                 *(name for name in (*derives[slug], *before) if name in gone),
-                # (Only while still forgotten: `forget --undo` releases it.)
-                *(
-                    name
-                    for name in map(_ref_slug, _as_list(was.get(FORGOTTEN_SOURCES)))
-                    if name in gone
-                ),
+                *(name for name in remembered if name not in back),
             }
         )
         meta.pop(FORGOTTEN_SOURCES, None)  # brainkit's to say, never an author's

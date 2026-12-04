@@ -332,7 +332,7 @@ def label(ws: Workspace, ref: str, level: str) -> str:
             env = item.latest
             if bronze.record_slug(env.channel, env.external_id) != slug:
                 continue
-            if env.channel != meta.get("channel", env.channel):
+            if env.channel != meta.get("channel"):
                 continue  # another channel's item that tidies to the same id
             if env.sensitivity == level:
                 return f"{slug} is already {level}"
@@ -357,10 +357,18 @@ def label(ws: Workspace, ref: str, level: str) -> str:
                 )
             return _relabelled(ws, slug, level, report.raised)
         raise CurateError(f"{slug}: its original is not in raw/, so it keeps its label")
+    gone = forgotten(ws.bundle)
+    remembered = list(map(_ref_slug, _read_list(meta.get(FORGOTTEN_SOURCES, ""))))
     below = [
         source
-        for source in map(_ref_slug, _read_list(meta.get("derived_from", "")))
+        # (A remembered source that is back, not forgotten and on file, is an
+        # ordinary source again: its own label is the floor.)
+        for source in (
+            *map(_ref_slug, _read_list(meta.get("derived_from", ""))),
+            *remembered,
+        )
         if source in files
+        and source not in gone
         and sensitivity_rank(
             parse_note(files[source].read_text(encoding="utf-8")).meta.get(
                 "sensitivity"
@@ -373,15 +381,10 @@ def label(ws: Workspace, ref: str, level: str) -> str:
             *(
                 source
                 for source in map(_ref_slug, _read_list(meta.get("derived_from", "")))
-                if source in forgotten(ws.bundle)
+                if source in gone
             ),
-            *(
-                source
-                for source in map(
-                    _ref_slug, _read_list(meta.get(FORGOTTEN_SOURCES, ""))
-                )
-                if source in forgotten(ws.bundle)
-            ),
+            # Remembered and still forgotten, or deleted: nothing can vouch.
+            *(s for s in remembered if s in gone or s not in files),
         }
     )
     if lost and sensitivity_rank(meta.get("sensitivity")) > SENSITIVITIES.index(level):

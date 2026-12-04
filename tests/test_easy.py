@@ -560,6 +560,16 @@ class TestForget:
         assert 'sensitivity: "restricted"' in again and f'["{first}"]' in again
         with pytest.raises(curate.CurateError, match="which you asked to forget"):
             curate.label(ws, filed.stem, "public")
+        # An undo of something already deleted releases nothing: no note vouches.
+        rows = json.loads((ws.state / "forgotten.json").read_text("utf-8"))
+        rows[first]["forgotten"] = False
+        (ws.state / "forgotten.json").write_text(json.dumps(rows), "utf-8")
+        with pytest.raises(curate.CurateError, match="which you asked to forget"):
+            curate.label(ws, filed.stem, "public")
+        ingest_notes(page, ws.bundle, namespace="gold", force=True)
+        assert f'["{first}"]' in filed.read_text("utf-8")
+        rows[first]["forgotten"] = True
+        (ws.state / "forgotten.json").write_text(json.dumps(rows), "utf-8")
         fresh = tmp_path / "another.md"
         fresh.write_text(
             f'---\ntitle: "Another"\ntype: "subject"\n'

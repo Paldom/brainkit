@@ -151,6 +151,8 @@ def forget(
             # that id was this note. Never an id another note has now. (Also
             # for a note forgotten before former ids were recorded.)
             for old in _former_ids(files, slug):
+                if old in own:
+                    continue  # forgotten in its own right: not this note's to undo
                 if (old in gone) == undo:
                     rows[old] = {
                         "at": _now(),

@@ -39,6 +39,7 @@ from brainkit.brain import (
     _writer_lock,
     build_index,
     forgotten,
+    hidden,
     in_job_window,
     raise_derived,
     refresh_projections,
@@ -151,7 +152,7 @@ def forget(
                     rows[old] = {
                         "at": _now(),
                         "forgotten": not undo,
-                        "reason": f"a former id of {slug}",
+                        "former_of": slug,
                     }
                     touched = True
     if changed or touched:
@@ -172,7 +173,7 @@ def _former_ids(files: Mapping[str, Path], slug: str) -> list[str]:
 def waiting(ws: Workspace) -> list[str]:
     """Forgotten notes whose bytes are still here."""
     files = _files(ws)
-    return sorted(slug for slug in forgotten(ws.bundle) if slug in files)
+    return sorted(slug for slug in hidden(ws.bundle) if slug in files)
 
 
 def _remove_tree(path: Path) -> None:
@@ -320,7 +321,7 @@ def purge(ws: Workspace, only: Sequence[str] = ()) -> list[str]:
                 old: {
                     "at": _now(),
                     "forgotten": True,
-                    "reason": f"a former id of {slug}",
+                    "former_of": slug,
                 }
                 for old in _former_ids(files, slug)
                 if old not in forgotten(ws.bundle)
@@ -393,6 +394,9 @@ def label(ws: Workspace, ref: str, level: str) -> str:
             return _relabelled(ws, slug, level, report.raised)
         raise CurateError(f"{slug}: its original is not in raw/, so it keeps its label")
     gone = forgotten(ws.bundle)
+    # (Also the former ids of a forgotten note that is still on file, for a
+    # list written before former ids were recorded.)
+    gone |= {old for held in gone & set(files) for old in _former_ids(files, held)}
     remembered = list(map(_ref_slug, _read_list(meta.get(FORGOTTEN_SOURCES, ""))))
     undone = released(ws.bundle)
     back = [s for s in remembered if s in undone and s in files]

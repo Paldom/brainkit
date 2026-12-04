@@ -2741,7 +2741,7 @@ def _ingest_note_files(
                     meta["aliases"] = _union(meta.get("aliases"), [prior.stem])
                 # (Which forgotten notes a page was built from is brainkit's
                 # to record, never an import's to claim.)
-                meta.pop(FORGOTTEN_SOURCES, None)
+                stated = _as_list(meta.pop(FORGOTTEN_SOURCES, None))
                 # What brainkit recorded on the page this was, and on the
                 # source note it merges into, goes with it.
                 recorded = sorted(
@@ -2757,10 +2757,11 @@ def _ingest_note_files(
                         # is forgotten now.)
                         if field == FORGOTTEN_SOURCES or _ref_slug(name) in gone
                     }
-                    # ... and what this import itself says it is built from.
+                    # ... and what this import itself says it is built from
+                    # (or was: a claim counts only for an id that IS forgotten).
                     | {
                         former.get(_ref_slug(name), _ref_slug(name))
-                        for name in _as_list(meta.get("derived_from"))
+                        for name in (*_as_list(meta.get("derived_from")), *stated)
                         if _ref_slug(name) in gone
                     }
                 )
@@ -3041,7 +3042,7 @@ def released(brain_dir: Path) -> frozenset[str]:
     if _owning_workspace(brain_dir) is None:
         return frozenset()
     return frozenset(
-        slug for slug, gone in _forgotten_rows(brain_dir).items() if not gone
+        slug for slug, (gone, _f) in _forgotten_rows(brain_dir).items() if not gone
     )
 
 
@@ -3054,17 +3055,31 @@ def forgotten(brain_dir: Path) -> frozenset[str]:
     has the list, whether or not its bytes were purged yet. A bare bundle
     forgets nothing.
     """
-    return frozenset(slug for slug, gone in _forgotten_rows(brain_dir).items() if gone)
+    return frozenset(
+        slug for slug, (gone, _f) in _forgotten_rows(brain_dir).items() if gone
+    )
 
 
-def _forgotten_rows(brain_dir: Path) -> dict[str, bool]:
-    """Every id a machine's list names -> whether the latest word forgets it."""
+def hidden(brain_dir: Path) -> frozenset[str]:
+    """The forgotten notes themselves: what no reader is shown. Not the ids a
+    forgotten note used to have: such an id is remembered for the checks that
+    protect an audience, but a note that has that id NOW is its own note."""
+    return frozenset(
+        slug
+        for slug, (gone, former) in _forgotten_rows(brain_dir).items()
+        if gone and not former
+    )
+
+
+def _forgotten_rows(brain_dir: Path) -> dict[str, tuple[bool, bool]]:
+    """Every id a machine's list names -> (whether the latest word forgets it,
+    whether it is named only as a former id of a forgotten note)."""
     from brainkit import workspace
 
     root = workspace.find_root(brain_dir.resolve().parent)
     if root is None:
         return {}
-    latest: dict[str, tuple[str, bool]] = {}
+    latest: dict[str, tuple[str, bool, bool]] = {}
     for path in sorted(root.glob(f"{workspace.STATE_DIRNAME}/*/{FORGOTTEN_FILENAME}")):
         try:
             rows = json.loads(path.read_text(encoding="utf-8"))
@@ -3073,10 +3088,14 @@ def _forgotten_rows(brain_dir: Path) -> dict[str, bool]:
         for slug, row in rows.items() if isinstance(rows, dict) else ():
             if not isinstance(row, dict):
                 continue
-            said = (str(row.get("at") or ""), row.get("forgotten") is not False)
+            said = (
+                str(row.get("at") or ""),
+                row.get("forgotten") is not False,
+                bool(row.get("former_of")),
+            )
             if slug not in latest or said[0] >= latest[slug][0]:
                 latest[slug] = said
-    return {slug: gone for slug, (_at, gone) in latest.items()}
+    return {slug: (gone, former) for slug, (_at, gone, former) in latest.items()}
 
 
 def _within_ceiling(note: Note) -> bool:
@@ -3117,7 +3136,7 @@ def _iter_notes(
     ]
     if _READ_CEILING[0]:
         found = [(path, note) for path, note in found if _within_ceiling(note)]
-    gone = frozenset() if with_forgotten else forgotten(brain_dir)
+    gone = frozenset() if with_forgotten else hidden(brain_dir)
     if gone:
         found = [
             (path, note)

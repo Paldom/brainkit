@@ -628,6 +628,21 @@ class TestForget:
         text = source.read_text("utf-8")
         assert 'sensitivity: "restricted"' in text and '["jan"]' in text
 
+    def test_a_new_note_under_a_forgotten_notes_old_id_is_its_own_note(
+        self, ws: Workspace
+    ) -> None:
+        folder = ws.bundle / "notes" / "imported"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "notes-2026.md").write_text(
+            '---\ntitle: "Notes 2026"\naliases: ["notes"]\n---\n\nOld text.\n'
+        )
+        curate.forget(ws, ["notes-2026"])
+        (folder / "notes.md").write_text('---\ntitle: "Notes"\n---\n\nA zebra page.\n')
+        assert search(ws.bundle, "zebra")  # visible: it has that id now
+        assert curate.waiting(ws) == ["notes-2026"]
+        curate.purge(ws)
+        assert (folder / "notes.md").is_file()
+
     def test_undoing_brings_the_former_ids_back_too(self, ws: Workspace) -> None:
         plain = ws.bundle / "notes" / "imported" / "january.md"
         plain.parent.mkdir(parents=True, exist_ok=True)

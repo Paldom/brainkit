@@ -805,6 +805,15 @@ class TestForget:
         curate.purge(ws)
         rows = json.loads((ws.state / "forgotten.json").read_text("utf-8"))
         assert rows["jan"]["former_of"] == ["january"] and rows["jan"]["forgotten"]
+        # (Whichever sorts first: here the note with the old id goes last.)
+        (folder / "winter.md").write_text('---\ntitle: "W"\n---\n\nText.\n')
+        (folder / "december.md").write_text(
+            '---\ntitle: "D"\naliases: ["winter"]\n---\n\nText.\n'
+        )
+        curate.forget(ws, ["winter", "december"])
+        curate.purge(ws)
+        rows = json.loads((ws.state / "forgotten.json").read_text("utf-8"))
+        assert rows["winter"]["former_of"] == ["december"]
 
     def test_a_damaged_list_forgets_nothing(self, ws: Workspace) -> None:
         slug = keep(ws)

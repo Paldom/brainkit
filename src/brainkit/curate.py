@@ -155,7 +155,7 @@ def forget(
             # note. The list only ever ADDS a note's name to such an id; the id
             # is forgotten for as long as any note it names is, so an undo has
             # nothing to take back. Never an id another note has now.
-            for old in () if undo else _former_ids(files, slug):
+            for old in () if undo else _former_ids(files, slug, own):
                 if slug not in claims.setdefault(old, set()):
                     claims[old].add(slug)
                     rows[old] = _former_row(old, own, claims)
@@ -182,13 +182,16 @@ def _former_row(
     return {"at": _now(), "forgotten": old in own, "former_of": sorted(claims[old])}
 
 
-def _former_ids(files: Mapping[str, Path], slug: str) -> list[str]:
-    """The ids a note used to have, except any that another note has now."""
+def _former_ids(
+    files: Mapping[str, Path], slug: str, own: Collection[str] = ()
+) -> list[str]:
+    """The ids a note used to have, except any that another note has now.
+    (A forgotten note, ``own``, does not count as having an id: both may go.)"""
     meta = parse_note(files[slug].read_text(encoding="utf-8")).meta
     return [
         old
         for old in map(_ref_slug, _read_list(meta.get("aliases", "")))
-        if old and old not in files
+        if old and old != slug and (old not in files or old in own)
     ]
 
 
@@ -341,7 +344,7 @@ def purge(ws: Workspace, only: Sequence[str] = ()) -> list[str]:
             # Before the file goes: its former ids stay forgotten after it.
             claims, own = _claims(ws), hidden(ws.bundle)
             late: dict[str, dict[str, object]] = {}
-            for old in _former_ids(files, slug):
+            for old in _former_ids(files, slug, own):
                 if slug not in claims.setdefault(old, set()):
                     claims[old].add(slug)
                     late[old] = _former_row(old, own, claims)
@@ -350,7 +353,6 @@ def purge(ws: Workspace, only: Sequence[str] = ()) -> list[str]:
             for original in _originals(ws, path, meta):
                 _remove_tree(original) if original.is_dir() else original.unlink()
             path.unlink()
-            del files[slug]  # its id is free now, for the next one's former ids
             done.append(f"deleted {slug}")
         if done:
             build_index(ws.bundle)

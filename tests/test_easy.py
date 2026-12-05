@@ -38,6 +38,7 @@ from brainkit.brain import (
     ingest_research_project,
     job_window,
     read_note,
+    released,
     search,
     set_read_ceiling,
 )
@@ -607,6 +608,7 @@ class TestForget:
         # real forget or undo of that note, from any machine, outranks it.)
         rows = json.loads((ws.state / "forgotten.json").read_text("utf-8"))
         assert rows[second] == {"at": "", "forgotten": False, "former_of": ["january"]}
+        assert second not in released(ws.bundle)  # and it is not an undo
         (ws.state / "forgotten.json").write_text(
             json.dumps(
                 {"january": {"at": "2026-12-01T00:00:00+00:00", "forgotten": True}}

@@ -3066,7 +3066,7 @@ def released(brain_dir: Path) -> frozenset[str]:
     if _owning_workspace(brain_dir) is None:
         return frozenset()
     return frozenset(
-        slug for slug, (gone, _f) in _forgotten_rows(brain_dir).items() if not gone
+        slug for slug, (gone, _f) in _forgotten_rows(brain_dir).items() if gone is False
     )
 
 
@@ -3098,7 +3098,9 @@ def hidden(brain_dir: Path) -> frozenset[str]:
     )
 
 
-def _forgotten_rows(brain_dir: Path) -> dict[str, tuple[bool, tuple[str, ...]]]:
+def _forgotten_rows(
+    brain_dir: Path,
+) -> dict[str, tuple[bool | None, tuple[str, ...]]]:
     """Every id a machine's list names -> (whether the latest word forgets the
     note with that id, every note the lists say once had it as a former id).
     The names are only ever added to; whether one counts is its own row's say."""
@@ -3124,8 +3126,11 @@ def _forgotten_rows(brain_dir: Path) -> dict[str, tuple[bool, tuple[str, ...]]]:
             names.setdefault(slug, set()).update(
                 map(str, of if isinstance(of, list) else [of] if of else [])
             )
+    # (An undated "not forgotten" is no word at all, None: a row that only
+    # records former ids. Not an undo.)
     return {
-        slug: (gone, tuple(sorted(names[slug]))) for slug, (_at, gone) in latest.items()
+        slug: (gone or (False if at else None), tuple(sorted(names[slug])))
+        for slug, (at, gone) in latest.items()
     }
 
 

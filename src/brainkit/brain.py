@@ -2504,11 +2504,12 @@ def _ingest_note_files(
                 former.setdefault(old, set()).add(now)
     # (After a purge no note on file says whose id it was: the list does. When
     # the two name different notes, the page is held for both.)
-    for old, (is_gone, owners) in _forgotten_rows(brain_dir).items():
-        if is_gone and owners and old not in here:
-            former.setdefault(old, set()).update(owners)
+    own = hidden(brain_dir)
+    for old, (_own, owners) in _forgotten_rows(brain_dir).items():
+        if old not in here and own.intersection(owners):
+            former.setdefault(old, set()).update(own.intersection(owners))
     # (An id that is also a forgotten note in its own right stays itself too.)
-    for old in former.keys() & hidden(brain_dir):
+    for old in former.keys() & own:
         former[old].add(old)
     gone |= set(former)
     undone = released(brain_dir)
@@ -3077,8 +3078,13 @@ def forgotten(brain_dir: Path) -> frozenset[str]:
     has the list, whether or not its bytes were purged yet. A bare bundle
     forgets nothing.
     """
+    rows = _forgotten_rows(brain_dir)
+    own = {slug for slug, (gone, _names) in rows.items() if gone}
+    # ... and the ids a forgotten note used to have, for as long as any note
+    # that had the id is forgotten. (Derived, never stored: an undo and a
+    # forgetting again cannot lose it.)
     return frozenset(
-        slug for slug, (gone, _f) in _forgotten_rows(brain_dir).items() if gone
+        own | {slug for slug, (_g, names) in rows.items() if own.intersection(names)}
     )
 
 
@@ -3087,21 +3093,21 @@ def hidden(brain_dir: Path) -> frozenset[str]:
     forgotten note used to have: such an id is remembered for the checks that
     protect an audience, but a note that has that id NOW is its own note."""
     return frozenset(
-        slug
-        for slug, (gone, former) in _forgotten_rows(brain_dir).items()
-        if gone and not former
+        slug for slug, (gone, _names) in _forgotten_rows(brain_dir).items() if gone
     )
 
 
 def _forgotten_rows(brain_dir: Path) -> dict[str, tuple[bool, tuple[str, ...]]]:
-    """Every id a machine's list names -> (whether the latest word forgets it,
-    the forgotten notes it is only a former id of, if any)."""
+    """Every id a machine's list names -> (whether the latest word forgets the
+    note with that id, every note the lists say once had it as a former id).
+    The names are only ever added to; whether one counts is its own row's say."""
     from brainkit import workspace
 
     root = workspace.find_root(brain_dir.resolve().parent)
     if root is None:
         return {}
-    latest: dict[str, tuple[str, bool, tuple[str, ...]]] = {}
+    latest: dict[str, tuple[str, bool]] = {}
+    names: dict[str, set[str]] = {}
     for path in sorted(root.glob(f"{workspace.STATE_DIRNAME}/*/{FORGOTTEN_FILENAME}")):
         try:
             rows = json.loads(path.read_text(encoding="utf-8"))
@@ -3110,14 +3116,16 @@ def _forgotten_rows(brain_dir: Path) -> dict[str, tuple[bool, tuple[str, ...]]]:
         for slug, row in rows.items() if isinstance(rows, dict) else ():
             if not isinstance(row, dict):
                 continue
-            said = (
-                str(row.get("at") or ""),
-                row.get("forgotten") is not False,
-                tuple(map(str, _as_list(row.get("former_of")))),
-            )
+            said = (str(row.get("at") or ""), row.get("forgotten") is not False)
             if slug not in latest or said[0] >= latest[slug][0]:
                 latest[slug] = said
-    return {slug: (gone, former) for slug, (_at, gone, former) in latest.items()}
+            of = row.get("former_of")
+            names.setdefault(slug, set()).update(
+                map(str, of if isinstance(of, list) else [of] if of else [])
+            )
+    return {
+        slug: (gone, tuple(sorted(names[slug]))) for slug, (_at, gone) in latest.items()
+    }
 
 
 def _within_ceiling(note: Note) -> bool:

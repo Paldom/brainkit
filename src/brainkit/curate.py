@@ -21,7 +21,7 @@ import os
 import re
 import shutil
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 
 from brainkit import bronze, parse_note, sessions
@@ -139,55 +139,47 @@ def forget(
     claims = _claims(ws)
     # (A note's own row is judged by what is hidden: a note that took the id a
     # forgotten note used to have is not forgotten, and can be.)
-    own = hidden(ws.bundle)
+    own = set(hidden(ws.bundle))
     changed: list[str] = []
     touched = False
     for ref in refs:
         for slug in _family(resolve(ws, ref, files), files):
             if (slug in own) == undo:
                 rows[slug] = {"at": _now(), "forgotten": not undo, "reason": reason}
+                if claims.get(slug):  # what the id was a former id of stays on record
+                    rows[slug]["former_of"] = sorted(claims[slug])
+                own.symmetric_difference_update({slug})
                 changed.append(slug)
-            # Its former ids go with it (and come back with it): a page may
-            # still cite it by one, and after a purge nothing else would say
-            # that id was this note. Never an id another note has now. (Also
-            # for a note forgotten before former ids were recorded.)
-            # (And the ids the list itself says were this note's: a note
-            # filed again after a purge no longer names them.)
-            mine = _former_ids(files, slug)
-            listed = [
-                o for o, names in claims.items() if slug in names and o not in files
-            ]
-            for old in dict.fromkeys([*mine, *listed]):
-                if old in own:
-                    continue  # forgotten in its own right: not this note's to undo
-                # An id is held for EVERY forgotten note that had it, and is
-                # released when the last of them is undone. (An undo also
-                # speaks for the ids this note itself used to have, unless
-                # such a one is a forgotten note in its own right.)
-                names = claims.get(old, set())
-                ours = {slug, *(m for m in mine if m not in own)}
-                left = names - ours if undo else names | {slug}
-                if left == names:
-                    continue
-                claims[old] = left
-                rows[old] = {
-                    "at": _now(),
-                    "forgotten": bool(left),
-                    "former_of": sorted(left),
-                }
-                touched = True
+            # Its former ids are forgotten with it: a page may still cite it by
+            # one, and after a purge nothing else would say that id was this
+            # note. The list only ever ADDS a note's name to such an id; the id
+            # is forgotten for as long as any note it names is, so an undo has
+            # nothing to take back. Never an id another note has now.
+            for old in () if undo else _former_ids(files, slug):
+                if slug not in claims.setdefault(old, set()):
+                    claims[old].add(slug)
+                    rows[old] = _former_row(old, own, claims)
+                    touched = True
     if changed or touched:
         _save(ws, rows)
     return changed
 
 
 def _claims(ws: Workspace) -> dict[str, set[str]]:
-    """Each forgotten former id -> the forgotten notes the list says had it."""
+    """Each id -> the notes the lists say once had it as a former id."""
     return {
         old: set(names)
-        for old, (gone, names) in _forgotten_rows(ws.bundle).items()
-        if gone and names
+        for old, (_gone, names) in _forgotten_rows(ws.bundle).items()
+        if names
     }
+
+
+def _former_row(
+    old: str, own: Collection[str], claims: Mapping[str, set[str]]
+) -> dict[str, object]:
+    """The list row for an id some forgotten note used to have. (``forgotten``
+    stays what it was: that is about the note with this id, if there is one.)"""
+    return {"at": _now(), "forgotten": old in own, "former_of": sorted(claims[old])}
 
 
 def _former_ids(files: Mapping[str, Path], slug: str) -> list[str]:
@@ -348,15 +340,11 @@ def purge(ws: Workspace, only: Sequence[str] = ()) -> list[str]:
             meta = parse_note(path.read_text(encoding="utf-8")).meta
             # Before the file goes: its former ids stay forgotten after it.
             claims, own = _claims(ws), hidden(ws.bundle)
-            late = {
-                old: {
-                    "at": _now(),
-                    "forgotten": True,
-                    "former_of": sorted({*claims.get(old, ()), slug}),
-                }
-                for old in _former_ids(files, slug)
-                if old not in own and slug not in claims.get(old, ())
-            }
+            late: dict[str, dict[str, object]] = {}
+            for old in _former_ids(files, slug):
+                if slug not in claims.setdefault(old, set()):
+                    claims[old].add(slug)
+                    late[old] = _former_row(old, own, claims)
             if late:
                 _save(ws, {**_own(ws), **late})
             for original in _originals(ws, path, meta):

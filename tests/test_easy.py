@@ -701,6 +701,19 @@ class TestForget:
         time.sleep(1.1)
         curate.forget(ws, ["january"], undo=True)
         assert forgotten(ws.bundle) == frozenset()
+        # Forgetting it again forgets them again: the list never drops a name.
+        time.sleep(1.1)
+        curate.forget(ws, ["january"])
+        assert forgotten(ws.bundle) == {"january", "jan"}
+        # And a new note under the old id, forgotten and undone in its own
+        # right, does not release the id for the note that had it first.
+        (plain.parent / "jan.md").write_text('---\ntitle: "Jan"\n---\n\nNew.\n')
+        time.sleep(1.1)
+        curate.forget(ws, ["jan"])
+        time.sleep(1.1)
+        curate.forget(ws, ["jan"], undo=True)
+        (plain.parent / "jan.md").unlink()
+        assert forgotten(ws.bundle) == {"january", "jan"}
 
     def test_an_id_two_forgotten_notes_claim_holds_a_page_for_both(
         self, ws: Workspace, tmp_path: Path

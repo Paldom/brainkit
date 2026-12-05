@@ -754,6 +754,19 @@ class TestForget:
         ingest_notes(page, ws.bundle, namespace="gold")
         (filed,) = notes_in(ws.bundle / "notes" / "subjects")
         assert 'forgotten_sources: ["january", "winter"]' in filed.read_text("utf-8")
+        # The list names both, so the id outlives a purge of one and an undo
+        # of the other ...
+        curate.purge(ws, ["january"])
+        time.sleep(1.1)
+        curate.forget(ws, ["winter"], undo=True)
+        assert forgotten(ws.bundle) == {"january", "jan"}
+        with pytest.raises(curate.CurateError, match="which you asked to forget"):
+            curate.label(ws, filed.stem, "public")
+        # ... and forgetting that one again adds its name back.
+        time.sleep(1.1)
+        curate.forget(ws, ["winter"])
+        rows = json.loads((ws.state / "forgotten.json").read_text("utf-8"))
+        assert rows["jan"]["former_of"] == ["january", "winter"]
 
     def test_a_damaged_list_forgets_nothing(self, ws: Workspace) -> None:
         slug = keep(ws)

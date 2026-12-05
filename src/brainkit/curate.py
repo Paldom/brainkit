@@ -136,7 +136,7 @@ def forget(
     reader, now; ``undo`` brings them back. Returns the ids it changed."""
     files = _files(ws)
     rows = _own(ws)
-    gone = forgotten(ws.bundle)
+    claims = _claims(ws)
     # (A note's own row is judged by what is hidden: a note that took the id a
     # forgotten note used to have is not forgotten, and can be.)
     own = hidden(ws.bundle)
@@ -153,26 +153,41 @@ def forget(
             # for a note forgotten before former ids were recorded.)
             # (And the ids the list itself says were this note's: a note
             # filed again after a purge no longer names them.)
-            said = _forgotten_rows(ws.bundle)
             mine = _former_ids(files, slug)
             listed = [
-                old for old, (_g, of) in said.items() if of == slug and old not in files
+                o for o, names in claims.items() if slug in names and o not in files
             ]
             for old in dict.fromkeys([*mine, *listed]):
                 if old in own:
                     continue  # forgotten in its own right: not this note's to undo
-                if undo and said.get(old, (False, ""))[1] not in ("", slug, *mine):
-                    continue  # the list says it was another note's: not this undo's
-                if (old in gone) == undo:
-                    rows[old] = {
-                        "at": _now(),
-                        "forgotten": not undo,
-                        "former_of": slug,
-                    }
-                    touched = True
+                # An id is held for EVERY forgotten note that had it, and is
+                # released when the last of them is undone. (An undo also
+                # speaks for the ids this note itself used to have, unless
+                # such a one is a forgotten note in its own right.)
+                names = claims.get(old, set())
+                ours = {slug, *(m for m in mine if m not in own)}
+                left = names - ours if undo else names | {slug}
+                if left == names:
+                    continue
+                claims[old] = left
+                rows[old] = {
+                    "at": _now(),
+                    "forgotten": bool(left),
+                    "former_of": sorted(left),
+                }
+                touched = True
     if changed or touched:
         _save(ws, rows)
     return changed
+
+
+def _claims(ws: Workspace) -> dict[str, set[str]]:
+    """Each forgotten former id -> the forgotten notes the list says had it."""
+    return {
+        old: set(names)
+        for old, (gone, names) in _forgotten_rows(ws.bundle).items()
+        if gone and names
+    }
 
 
 def _former_ids(files: Mapping[str, Path], slug: str) -> list[str]:
@@ -332,14 +347,15 @@ def purge(ws: Workspace, only: Sequence[str] = ()) -> list[str]:
             path = files[slug]
             meta = parse_note(path.read_text(encoding="utf-8")).meta
             # Before the file goes: its former ids stay forgotten after it.
+            claims, own = _claims(ws), hidden(ws.bundle)
             late = {
                 old: {
                     "at": _now(),
                     "forgotten": True,
-                    "former_of": slug,
+                    "former_of": sorted({*claims.get(old, ()), slug}),
                 }
                 for old in _former_ids(files, slug)
-                if old not in forgotten(ws.bundle)
+                if old not in own and slug not in claims.get(old, ())
             }
             if late:
                 _save(ws, {**_own(ws), **late})

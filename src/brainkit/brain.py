@@ -2498,14 +2498,15 @@ def _ingest_note_files(
     former: dict[str, set[str]] = {}
     for its_path, it in everything:
         now = it.meta.get("slug") or its_path.stem
-        for old in _read_list(it.meta.get("aliases", "")) if now in gone else ():
-            if old not in here:
+        aliases = _read_list(it.meta.get("aliases", "")) if now in gone else []
+        for old in map(_ref_slug, aliases):
+            if old and old not in here:
                 former.setdefault(old, set()).add(now)
     # (After a purge no note on file says whose id it was: the list does. When
     # the two name different notes, the page is held for both.)
-    for old, (is_gone, now) in _forgotten_rows(brain_dir).items():
-        if is_gone and now and old not in here:
-            former.setdefault(old, set()).add(now)
+    for old, (is_gone, owners) in _forgotten_rows(brain_dir).items():
+        if is_gone and owners and old not in here:
+            former.setdefault(old, set()).update(owners)
     # (An id that is also a forgotten note in its own right stays itself too.)
     for old in former.keys() & hidden(brain_dir):
         former[old].add(old)
@@ -3092,15 +3093,15 @@ def hidden(brain_dir: Path) -> frozenset[str]:
     )
 
 
-def _forgotten_rows(brain_dir: Path) -> dict[str, tuple[bool, str]]:
+def _forgotten_rows(brain_dir: Path) -> dict[str, tuple[bool, tuple[str, ...]]]:
     """Every id a machine's list names -> (whether the latest word forgets it,
-    the forgotten note it is only a former id of, if any)."""
+    the forgotten notes it is only a former id of, if any)."""
     from brainkit import workspace
 
     root = workspace.find_root(brain_dir.resolve().parent)
     if root is None:
         return {}
-    latest: dict[str, tuple[str, bool, str]] = {}
+    latest: dict[str, tuple[str, bool, tuple[str, ...]]] = {}
     for path in sorted(root.glob(f"{workspace.STATE_DIRNAME}/*/{FORGOTTEN_FILENAME}")):
         try:
             rows = json.loads(path.read_text(encoding="utf-8"))
@@ -3112,7 +3113,7 @@ def _forgotten_rows(brain_dir: Path) -> dict[str, tuple[bool, str]]:
             said = (
                 str(row.get("at") or ""),
                 row.get("forgotten") is not False,
-                str(row.get("former_of") or ""),
+                tuple(map(str, _as_list(row.get("former_of")))),
             )
             if slug not in latest or said[0] >= latest[slug][0]:
                 latest[slug] = said

@@ -702,7 +702,7 @@ class TestForget:
         curate.forget(ws, ["january"], undo=True)
         assert forgotten(ws.bundle) == frozenset()
 
-    def test_what_a_note_on_file_says_wins_over_an_old_list_row(
+    def test_an_id_two_forgotten_notes_claim_holds_a_page_for_both(
         self, ws: Workspace, tmp_path: Path
     ) -> None:
         second = keep(ws, "Security approved it.", external_id="review")
@@ -726,7 +726,14 @@ class TestForget:
         )
         ingest_notes(page, ws.bundle, namespace="gold")
         (filed,) = notes_in(ws.bundle / "notes" / "subjects")
-        assert 'forgotten_sources: ["winter"]' in filed.read_text("utf-8")
+        # Both claim the id, so the page is held for both ...
+        assert 'forgotten_sources: ["january", "winter"]' in filed.read_text("utf-8")
+        # ... and undoing one does not release the id the list gave the other.
+        time.sleep(1.1)
+        curate.forget(ws, ["winter"], undo=True)
+        assert forgotten(ws.bundle) == {"january", "jan"}
+        with pytest.raises(curate.CurateError, match="which you asked to forget"):
+            curate.label(ws, filed.stem, "public")
 
     def test_a_damaged_list_forgets_nothing(self, ws: Workspace) -> None:
         slug = keep(ws)

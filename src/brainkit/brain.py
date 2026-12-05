@@ -2494,20 +2494,17 @@ def _ingest_note_files(
     # may still cite it by one of those.
     # (Recorded under the note's CURRENT id, `former`, which is the one an
     # undo names.)
-    former = {
-        old: now
-        for old, now in _alias_map(
-            {(n.meta.get("slug") or p.stem): (p, n) for p, n in everything}
-        ).items()
-        if now in gone
-    }
-    # (After a purge no note on file says whose id it was: the list does.
-    # What a note on file says wins: the list may be out of date.)
-    former |= {
-        old: now
-        for old, (lost, now) in _forgotten_rows(brain_dir).items()
-        if lost and now and old not in here and old not in former
-    }
+    former: dict[str, set[str]] = {}
+    for old, now in _alias_map(
+        {(n.meta.get("slug") or p.stem): (p, n) for p, n in everything}
+    ).items():
+        if now in gone:
+            former.setdefault(old, set()).add(now)
+    # (After a purge no note on file says whose id it was: the list does. When
+    # the two name different notes, the page is held for both.)
+    for old, (is_gone, now) in _forgotten_rows(brain_dir).items():
+        if is_gone and now and old not in here:
+            former.setdefault(old, set()).add(now)
     gone |= set(former)
     undone = released(brain_dir)
     elsewhere = {
@@ -2683,16 +2680,18 @@ def _ingest_note_files(
         lost = sorted(
             {
                 *(
-                    former.get(name, name)
+                    now
                     for name in (*derives[slug], *before)
                     if name in gone
+                    for now in former.get(name, {name})
                 ),
                 *(name for name in remembered if name not in back),
                 # (What the import itself states counts only while it is true.)
                 *(
-                    former.get(name, name)
+                    now
                     for name in map(_ref_slug, _as_list(meta.get(FORGOTTEN_SOURCES)))
                     if name in gone
+                    for now in former.get(name, {name})
                 ),
             }
         )
@@ -2762,7 +2761,7 @@ def _ingest_note_files(
                 # source note it merges into, goes with it.
                 recorded = sorted(
                     {
-                        former.get(_ref_slug(name), _ref_slug(name))
+                        now
                         for earlier in (note_path, prior)
                         if earlier is not None and earlier.is_file()
                         for field in (FORGOTTEN_SOURCES, "derived_from")
@@ -2772,13 +2771,15 @@ def _ingest_note_files(
                         # (All it remembered; of what it was built from, what
                         # is forgotten now.)
                         if field == FORGOTTEN_SOURCES or _ref_slug(name) in gone
+                        for now in former.get(_ref_slug(name), {_ref_slug(name)})
                     }
                     # ... and what this import itself says it is built from
                     # (or was: a claim counts only for an id that IS forgotten).
                     | {
-                        former.get(_ref_slug(name), _ref_slug(name))
+                        now
                         for name in (*_as_list(meta.get("derived_from")), *stated)
                         if _ref_slug(name) in gone
+                        for now in former.get(_ref_slug(name), {_ref_slug(name)})
                     }
                 )
                 if recorded:

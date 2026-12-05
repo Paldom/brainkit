@@ -153,14 +153,16 @@ def forget(
             # for a note forgotten before former ids were recorded.)
             # (And the ids the list itself says were this note's: a note
             # filed again after a purge no longer names them.)
+            said = _forgotten_rows(ws.bundle)
+            mine = _former_ids(files, slug)
             listed = [
-                old
-                for old, (_gone, of) in _forgotten_rows(ws.bundle).items()
-                if of == slug and old not in files
+                old for old, (_g, of) in said.items() if of == slug and old not in files
             ]
-            for old in dict.fromkeys([*_former_ids(files, slug), *listed]):
+            for old in dict.fromkeys([*mine, *listed]):
                 if old in own:
                     continue  # forgotten in its own right: not this note's to undo
+                if undo and said.get(old, (False, ""))[1] not in ("", slug, *mine):
+                    continue  # the list says it was another note's: not this undo's
                 if (old in gone) == undo:
                     rows[old] = {
                         "at": _now(),

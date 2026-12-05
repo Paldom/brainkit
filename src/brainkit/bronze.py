@@ -58,7 +58,7 @@ from brainkit.brain import (
     _safe_slug,
     _typed_meta,
     build_index,
-    forgotten,
+    hidden,
     in_job_window,
     ingest_notes,
     ingest_research_project,
@@ -1126,7 +1126,7 @@ def unread(ws: Workspace) -> list[str]:
     for item in items(ws):
         if item.tombstone is None:
             held[(item.channel, item.latest.external_id)] = item.payload
-    gone = forgotten(ws.bundle)
+    gone = hidden(ws.bundle)  # the notes themselves, not ids they once had
     return sorted(
         f"{channel}:{name}"
         for (channel, name), payload in held.items()
@@ -1157,7 +1157,7 @@ def settle_forgotten(ws: Workspace) -> bool:
     were last built (writer): an index must not go on listing a note the owner
     asked to forget, wherever the request was made. True when it rebuilt."""
     _require_writer(ws, "rebuilding the index")
-    gone = sorted(forgotten(ws.bundle))
+    gone = sorted(hidden(ws.bundle))  # what an index must not list
     stamp = ws.local / "forgotten.seen"
     try:
         seen = json.loads(stamp.read_text(encoding="utf-8"))
@@ -1180,7 +1180,7 @@ def _stage_sessions(
     if not ws.flag("sessions", "records"):
         return 0
     staged = 0
-    gone = forgotten(ws.bundle)
+    gone = hidden(ws.bundle)  # the notes themselves, not ids they once had
     for info in sessions.finished(ws):
         slug = record_slug(sessions.RECORD_CHANNEL, info.session_id)
         if slug in gone or known.get(slug, ("", "", ""))[2] == info.updated_at:

@@ -781,6 +781,31 @@ class TestForget:
         rows = json.loads((ws.state / "forgotten.json").read_text("utf-8"))
         assert rows["jan"]["former_of"] == ["january", "winter"]
 
+    def test_one_purge_of_a_note_and_the_note_with_its_old_id(
+        self, ws: Workspace, tmp_path: Path
+    ) -> None:
+        second = keep(ws, "Security approved it.", external_id="review")
+        folder = ws.bundle / "notes" / "imported"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "jan.md").write_text('---\ntitle: "Jan"\n---\n\nText.\n')
+        (folder / "january.md").write_text(
+            '---\ntitle: "January"\naliases: ["jan"]\n---\n\nText.\n'
+        )
+        curate.forget(ws, ["jan", "january"])
+        # While both are on file, a page citing the id is held for both.
+        page = tmp_path / "summary.md"
+        page.write_text(
+            f'---\ntitle: "Summary"\ntype: "subject"\nsensitivity: "public"\n'
+            f'derived_from: ["jan", "{second}"]\n---\n\nA summary.\n'
+        )
+        ingest_notes(page, ws.bundle, namespace="gold")
+        (filed,) = notes_in(ws.bundle / "notes" / "subjects")
+        assert 'forgotten_sources: ["jan", "january"]' in filed.read_text("utf-8")
+        # Purged together, the id is still recorded as the second one's too.
+        curate.purge(ws)
+        rows = json.loads((ws.state / "forgotten.json").read_text("utf-8"))
+        assert rows["jan"]["former_of"] == ["january"] and rows["jan"]["forgotten"]
+
     def test_a_damaged_list_forgets_nothing(self, ws: Workspace) -> None:
         slug = keep(ws)
         ws.state.mkdir(parents=True, exist_ok=True)

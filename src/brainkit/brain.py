@@ -2489,7 +2489,9 @@ def _ingest_note_files(
     # The forgotten notes, and the ids forgotten notes used to have. Not such
     # an id when a note on file has it now: that is another note.
     here = {(n.meta.get("slug") or p.stem) for p, n in everything}
-    gone = hidden(brain_dir) | (forgotten(brain_dir) - here)
+    own = hidden(brain_dir)
+    gone = own | (forgotten(brain_dir) - here)
+    visible = here - own
     # A forgotten note is also forgotten under the ids it used to have: a page
     # may still cite it by one of those.
     # (Recorded under the note's CURRENT id, `former`, which is the one an
@@ -2500,13 +2502,12 @@ def _ingest_note_files(
         now = it.meta.get("slug") or its_path.stem
         aliases = _read_list(it.meta.get("aliases", "")) if now in gone else []
         for old in map(_ref_slug, aliases):
-            if old and old not in here:
+            if old and old not in visible:
                 former.setdefault(old, set()).add(now)
     # (After a purge no note on file says whose id it was: the list does. When
     # the two name different notes, the page is held for both.)
-    own = hidden(brain_dir)
     for old, (_own, owners) in _forgotten_rows(brain_dir).items():
-        if old not in here and own.intersection(owners):
+        if old not in visible and own.intersection(owners):
             former.setdefault(old, set()).update(own.intersection(owners))
     # (An id that is also a forgotten note in its own right stays itself too.)
     for old in former.keys() & own:

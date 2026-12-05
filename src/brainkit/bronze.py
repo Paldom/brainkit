@@ -58,7 +58,6 @@ from brainkit.brain import (
     _safe_slug,
     _typed_meta,
     build_index,
-    forgotten,
     hidden,
     in_job_window,
     ingest_notes,
@@ -1127,7 +1126,7 @@ def unread(ws: Workspace) -> list[str]:
     for item in items(ws):
         if item.tombstone is None:
             held[(item.channel, item.latest.external_id)] = item.payload
-    gone = forgotten(ws.bundle)
+    gone = hidden(ws.bundle)  # the notes themselves, not ids they once had
     return sorted(
         f"{channel}:{name}"
         for (channel, name), payload in held.items()
@@ -1181,7 +1180,7 @@ def _stage_sessions(
     if not ws.flag("sessions", "records"):
         return 0
     staged = 0
-    gone = forgotten(ws.bundle)
+    gone = hidden(ws.bundle)  # the notes themselves, not ids they once had
     for info in sessions.finished(ws):
         slug = record_slug(sessions.RECORD_CHANNEL, info.session_id)
         if slug in gone or known.get(slug, ("", "", ""))[2] == info.updated_at:

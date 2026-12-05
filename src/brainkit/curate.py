@@ -241,7 +241,7 @@ def sweep_forgotten_sessions(ws: Workspace) -> int:
     (forgotten, and their record is gone). A purge reaches only the machine it
     ran on; this is how the others follow, each for itself, before it sends its
     copy anywhere again."""
-    gone = forgotten(ws.bundle)
+    gone = hidden(ws.bundle)  # the sessions themselves, never an id one once had
     if not gone:
         return 0
     records = ws.bundle / NOTES_DIRNAME / RECORDS_DIRNAME
@@ -350,6 +350,7 @@ def purge(ws: Workspace, only: Sequence[str] = ()) -> list[str]:
             for original in _originals(ws, path, meta):
                 _remove_tree(original) if original.is_dir() else original.unlink()
             path.unlink()
+            del files[slug]  # its id is free now, for the next one's former ids
             done.append(f"deleted {slug}")
         if done:
             build_index(ws.bundle)

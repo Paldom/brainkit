@@ -603,6 +603,10 @@ class TestForget:
         assert curate.forget(ws, ["january"]) == []
         assert forgotten(ws.bundle) == {"january", "jan", second}
         assert hidden(ws.bundle) == {"january"} and search(ws.bundle, "approved")
+        # (Such a row is no word on the note that has the id: undated, so any
+        # real forget or undo of that note, from any machine, outranks it.)
+        rows = json.loads((ws.state / "forgotten.json").read_text("utf-8"))
+        assert rows[second] == {"at": "", "forgotten": False, "former_of": ["january"]}
         (ws.state / "forgotten.json").write_text(
             json.dumps(
                 {"january": {"at": "2026-12-01T00:00:00+00:00", "forgotten": True}}

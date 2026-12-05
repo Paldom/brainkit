@@ -21,7 +21,7 @@ import os
 import re
 import shutil
 import stat
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from brainkit import bronze, parse_note, sessions
@@ -158,7 +158,7 @@ def forget(
             for old in () if undo else _former_ids(files, slug, every=True):
                 if slug not in claims.setdefault(old, set()):
                     claims[old].add(slug)
-                    rows[old] = _former_row(old, own, claims)
+                    rows[old] = _former_row(old, rows.get(old), claims)
                     touched = True
     if changed or touched:
         _save(ws, rows)
@@ -175,11 +175,13 @@ def _claims(ws: Workspace) -> dict[str, set[str]]:
 
 
 def _former_row(
-    old: str, own: Collection[str], claims: Mapping[str, set[str]]
+    old: str, mine: Mapping[str, object] | None, claims: Mapping[str, set[str]]
 ) -> dict[str, object]:
-    """The list row for an id some forgotten note used to have. (``forgotten``
-    stays what it was: that is about the note with this id, if there is one.)"""
-    return {"at": _now(), "forgotten": old in own, "former_of": sorted(claims[old])}
+    """The list row for an id some forgotten note used to have: this machine's
+    row for it with the names added. It says nothing new about the note that
+    HAS the id: with no row yet, an undated one that any real word outranks."""
+    base = dict(mine) if mine else {"at": "", "forgotten": False}
+    return {**base, "former_of": sorted(claims[old])}
 
 
 def _former_ids(
@@ -343,12 +345,12 @@ def purge(ws: Workspace, only: Sequence[str] = ()) -> list[str]:
             path = files[slug]
             meta = parse_note(path.read_text(encoding="utf-8")).meta
             # Before the file goes: its former ids stay forgotten after it.
-            claims, own = _claims(ws), hidden(ws.bundle)
+            claims, mine = _claims(ws), _own(ws)
             late: dict[str, dict[str, object]] = {}
             for old in _former_ids(files, slug, every=True):
                 if slug not in claims.setdefault(old, set()):
                     claims[old].add(slug)
-                    late[old] = _former_row(old, own, claims)
+                    late[old] = _former_row(old, mine.get(old), claims)
             if late:
                 _save(ws, {**_own(ws), **late})
             for original in _originals(ws, path, meta):

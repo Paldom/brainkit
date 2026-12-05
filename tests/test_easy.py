@@ -735,6 +735,26 @@ class TestForget:
         with pytest.raises(curate.CurateError, match="which you asked to forget"):
             curate.label(ws, filed.stem, "public")
 
+    def test_two_forgotten_notes_on_file_with_one_old_id_both_hold_a_page(
+        self, ws: Workspace, tmp_path: Path
+    ) -> None:
+        second = keep(ws, "Security approved it.", external_id="review")
+        folder = ws.bundle / "notes" / "imported"
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in ("january", "winter"):
+            (folder / f"{name}.md").write_text(
+                f'---\ntitle: "{name}"\naliases: ["jan"]\n---\n\nText.\n'
+            )
+        curate.forget(ws, ["january", "winter"])
+        page = tmp_path / "summary.md"
+        page.write_text(
+            f'---\ntitle: "Summary"\ntype: "subject"\nsensitivity: "public"\n'
+            f'derived_from: ["jan", "{second}"]\n---\n\nA summary.\n'
+        )
+        ingest_notes(page, ws.bundle, namespace="gold")
+        (filed,) = notes_in(ws.bundle / "notes" / "subjects")
+        assert 'forgotten_sources: ["january", "winter"]' in filed.read_text("utf-8")
+
     def test_a_damaged_list_forgets_nothing(self, ws: Workspace) -> None:
         slug = keep(ws)
         ws.state.mkdir(parents=True, exist_ok=True)

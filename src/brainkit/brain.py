@@ -2494,17 +2494,21 @@ def _ingest_note_files(
     # may still cite it by one of those.
     # (Recorded under the note's CURRENT id, `former`, which is the one an
     # undo names.)
+    # (Every forgotten note that names the id, not only the first.)
     former: dict[str, set[str]] = {}
-    for old, now in _alias_map(
-        {(n.meta.get("slug") or p.stem): (p, n) for p, n in everything}
-    ).items():
-        if now in gone:
-            former.setdefault(old, set()).add(now)
+    for its_path, it in everything:
+        now = it.meta.get("slug") or its_path.stem
+        for old in _read_list(it.meta.get("aliases", "")) if now in gone else ():
+            if old not in here:
+                former.setdefault(old, set()).add(now)
     # (After a purge no note on file says whose id it was: the list does. When
     # the two name different notes, the page is held for both.)
     for old, (is_gone, now) in _forgotten_rows(brain_dir).items():
         if is_gone and now and old not in here:
             former.setdefault(old, set()).add(now)
+    # (An id that is also a forgotten note in its own right stays itself too.)
+    for old in former.keys() & hidden(brain_dir):
+        former[old].add(old)
     gone |= set(former)
     undone = released(brain_dir)
     elsewhere = {

@@ -33,6 +33,7 @@ from brainkit import workspace as wsp
 from brainkit.brain import (
     WriterBusyError,
     forgotten,
+    hidden,
     ingest_notes,
     ingest_research_project,
     job_window,
@@ -597,9 +598,11 @@ class TestForget:
             )
         )
         assert forgotten(ws.bundle) == {"january"}
-        # Forgetting it again adds them; an id another note has now is not one.
+        # Forgetting it again adds them. (The list names every one, also an id
+        # another note has now; that note stays an ordinary, visible note.)
         assert curate.forget(ws, ["january"]) == []
-        assert forgotten(ws.bundle) == {"january", "jan"}
+        assert forgotten(ws.bundle) == {"january", "jan", second}
+        assert hidden(ws.bundle) == {"january"} and search(ws.bundle, "approved")
         (ws.state / "forgotten.json").write_text(
             json.dumps(
                 {"january": {"at": "2026-12-01T00:00:00+00:00", "forgotten": True}}

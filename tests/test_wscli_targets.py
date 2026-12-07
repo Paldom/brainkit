@@ -471,6 +471,16 @@ class TestLinksAndChecks:
         code, out, err = _run(capsys, "targets", "report", "--check")
         assert code == 1 and out == "report: 1 problem(s); do not push it as it is\n"
         assert "quotes notes above the 'internal' audience" in err
+        assert "status.md" not in err  # the notes are named, the place is not
+        code, _, err = _run(capsys, "targets", "report", "--check", "--why")
+        words = "margin on the ledger contract is twenty two percent and must never"
+        assert code == 1 and f'    status.md: "{words}' in err
+        assert err.rstrip().endswith('client team" (1 note(s))')
+        code, out, err = _run(capsys, "targets", "report", "--check", "--accept")
+        assert code == 0 and f'    accepted status.md: "{words}' in err
+        assert out.startswith("report: 1 quotation(s) accepted as read\n")
+        assert out.endswith("may not see\n")
+        assert _run(capsys, "targets", "report", "--check")[0] == 0
 
     def test_a_mirror_asks_the_writer_to_tombstone(
         self,

@@ -1,0 +1,183 @@
+{
+  "version": 1,
+  "title": "brainkit in 70 seconds",
+  "fps": 30,
+  "targets": ["pptx-16x9"],
+  "loop": false,
+  "brand": {
+    "background": "#EEEFF4",
+    "text": "#232F3E",
+    "accent": "#B7791F",
+    "font": "Inter"
+  },
+  "beats": [
+    {
+      "id": "hook",
+      "role": "hook",
+      "duration_s": 4.5,
+      "text": "Your project knows more than it remembers",
+      "visual": "Grey cards drift apart on a dark field: a meeting note, a chat thread, a research report, a ticket. Some fade out.",
+      "motion": "cards drift outward slowly, two fade away",
+      "transition": {
+        "type": "fade",
+        "overlap_s": 0.4
+      }
+    },
+    {
+      "id": "cost",
+      "role": "body",
+      "duration_s": 4.5,
+      "text": "Agents answer without sources",
+      "visual": "A chat bubble with a confident answer; under it an empty 'source:' line with a question mark. The grey cards sit unreachable behind it.",
+      "motion": "bubble appears, the source line stays empty and blinks once",
+      "transition": {
+        "type": "fade",
+        "overlap_s": 0.4
+      }
+    },
+    {
+      "id": "shift",
+      "role": "body",
+      "duration_s": 5,
+      "text": "brainkit: one cited wiki, in Git",
+      "visual": "The cards gather into one folder of markdown files; the folder outline is the first orange on screen. A small Git branch mark sits on its corner.",
+      "motion": "cards converge into the folder, the outline draws in orange",
+      "transition": {
+        "type": "fade",
+        "overlap_s": 0.4
+      }
+    },
+    {
+      "id": "flow",
+      "role": "body",
+      "duration_s": 5.5,
+      "text": "Raw in. Wiki built. Targets updated.",
+      "visual": "Three columns left to right joined by arrows: RAW (originals, verbatim), WIKI (cited notes, orange outline), TARGETS (docs, reports, articles).",
+      "motion": "columns appear left to right, arrows draw between them, one card travels the whole path",
+      "transition": {
+        "type": "fade",
+        "overlap_s": 0.4
+      }
+    },
+    {
+      "id": "capture",
+      "role": "body",
+      "duration_s": 6,
+      "text": "Drop anything in, kept as it was",
+      "visual": "A small terminal panel: cp kickoff.md ~/brains/acme/drop/. Beside it a meeting card drops into the RAW column, marked 'never edited'.",
+      "motion": "command types in, card slides into RAW and locks",
+      "transition": {
+        "type": "fade",
+        "overlap_s": 0.4
+      }
+    },
+    {
+      "id": "cite",
+      "role": "body",
+      "duration_s": 5.5,
+      "text": "Every note names its source",
+      "visual": "A wiki note in the WIKI column; a line runs from its 'source:' field back to the original card in RAW. A gate mark sits on the way in.",
+      "motion": "note appears through the gate, the source line draws back to the original",
+      "transition": {
+        "type": "fade",
+        "overlap_s": 0.4
+      }
+    },
+    {
+      "id": "search",
+      "role": "body",
+      "duration_s": 6.5,
+      "text": "Ask, and get the citation back",
+      "visual": "Terminal panel: brainkit search \"single sign-on\" and one hit with its citation highlighted in orange: (record: file:kickoff.md).",
+      "motion": "command types in, the hit appears, the citation highlights",
+      "transition": {
+        "type": "fade",
+        "overlap_s": 0.4
+      }
+    },
+    {
+      "id": "ceiling",
+      "role": "body",
+      "duration_s": 5.5,
+      "text": "Private notes stay out of public work",
+      "visual": "Notes labelled public, client, internal, restricted stacked by level; a horizontal ceiling line at 'client'. Notes above it are dimmed with a lock.",
+      "motion": "ceiling line draws across, notes above it dim and lock",
+      "transition": {
+        "type": "fade",
+        "overlap_s": 0.4
+      }
+    },
+    {
+      "id": "targets",
+      "role": "body",
+      "duration_s": 6,
+      "text": "Docs and reports update themselves",
+      "visual": "A wiki note on the left changes; an arrow runs to a docs page on the right where one line turns from old to new, with a pull request badge: brainkit/docs.",
+      "motion": "note changes, arrow pulses, the docs line swaps, badge appears",
+      "transition": {
+        "type": "fade",
+        "overlap_s": 0.4
+      }
+    },
+    {
+      "id": "review",
+      "role": "body",
+      "duration_s": 5,
+      "text": "Plan first, or apply by pull request",
+      "visual": "Two cards side by side: PLAN (a list of proposed changes, nothing touched) and APPLY (one commit, one rolling pull request, under your own name).",
+      "motion": "the two cards rise in one after the other",
+      "transition": {
+        "type": "fade",
+        "overlap_s": 0.4
+      }
+    },
+    {
+      "id": "round",
+      "role": "body",
+      "duration_s": 5.5,
+      "text": "A daily round keeps it current",
+      "visual": "A clock at 06:00 in the centre of a ring of six steps: pull, links, normalize, compile, research, update.",
+      "motion": "a marker travels once around the ring, each step lights as it passes",
+      "transition": {
+        "type": "fade",
+        "overlap_s": 0.4
+      }
+    },
+    {
+      "id": "agents",
+      "role": "body",
+      "duration_s": 5,
+      "text": "Your agents read it too",
+      "visual": "The wiki folder in the centre; three connectors out to CLI, skill and MCP server, each ending at a generic agent mark.",
+      "motion": "connectors draw outward from the folder",
+      "transition": {
+        "type": "fade",
+        "overlap_s": 0.4
+      }
+    },
+    {
+      "id": "start",
+      "role": "body",
+      "duration_s": 9,
+      "text": "Start by telling your agent",
+      "visual": "A large terminal panel with four lines: the install command; 'Set up a brain for this project'; cp kickoff.md ~/brains/acme/drop/; 'What did we promise about single sign-on?'. The two said to the agent are quoted, in orange.",
+      "motion": "the four lines appear one at a time",
+      "transition": {
+        "type": "fade",
+        "overlap_s": 0.4
+      }
+    },
+    {
+      "id": "cta",
+      "role": "cta",
+      "duration_s": 5,
+      "text": "github.com/Paldom/brainkit",
+      "visual": "The brainkit icon, the name, the line 'Plain markdown. No database. No service.' and the URL, all still.",
+      "motion": "fade in, then hold with no movement",
+      "transition": {
+        "type": "none",
+        "overlap_s": 0
+      }
+    }
+  ]
+}

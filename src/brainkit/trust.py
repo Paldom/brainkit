@@ -166,6 +166,15 @@ def labels(text: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(flag.kind for flag in scan(text, limit=1)))
 
 
+def visible(text: str) -> str:
+    """``text`` without the invisible and reordering characters ``scan`` flags.
+
+    For bytes that are not text. There such a code point is a coincidence of
+    the encoding, not a character anybody was shown.
+    """
+    return _HIDDEN_ANY.sub("", text)
+
+
 # --- grounding ---------------------------------------------------------------
 
 # Matched pairs only: "…", “…” or «…» — an unpaired run would otherwise

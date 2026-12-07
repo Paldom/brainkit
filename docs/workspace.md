@@ -312,7 +312,7 @@ on = "laptop"                                 # the one machine that follows it
 
 ```bash
 brainkit links              # each link: who follows it, how much of it is in the brain
-brainkit links scan         # follow now (the `links` job does this every 15 minutes)
+brainkit links scan         # follow now (the `links` job does this every 5 minutes)
 ```
 
 Nothing is moved and nothing in the workspace points at the folder. The follower
@@ -1100,8 +1100,11 @@ source.
   a private record, never edit or publish, but a page that tells an agent to
   "remember" something can get that text filed. It arrives labelled with its
   source, and `forget` removes it.
-- **One writer.** Moving the writer role is a manual profile edit on the writer
-  followed by a sync everywhere.
+- **One writer.** Moving the writer role is manual: sync everything first, then
+  name the new machine as `[sync] writer` in the profile on every machine, and
+  on every other machine set `[sync] peer` in `.brainkit/local.toml` to the new
+  writer's address. Machines whose profiles name different writers refuse to
+  sync.
 - **Session capture and resume are Claude Code only** for now, and depend on
   where Claude Code keeps transcripts. Sessions in Codex, Gemini, Grok or Kimi
   are not captured; what you ask those agents to remember is.

@@ -443,6 +443,77 @@ class TestCheckReadsWhatAPushPublishes:
         (ws.root / "out" / "wide.txt").write_bytes(SECRET_TALK.encode("utf-16-le"))
         assert len(targets.inspect(ws, files)) == 1
 
+    def test_an_image_hides_no_characters_and_text_still_cannot(
+        self, ws: Workspace, repo: Path
+    ) -> None:
+        target = self.target(ws, repo)
+        hidden = "\u202e\u200b\u200b\u200b\u200b"
+        for text in (
+            f"Plain.{hidden}\n".encode(),
+            f"Plain.{hidden}\n".encode("utf-16-le"),
+        ):
+            (repo / "docs" / "note.md").write_bytes(text)
+            (flagged,) = targets.inspect(ws, target)
+            assert "flagged hidden-chars" in flagged
+        (repo / "docs" / "note.md").unlink()
+        # No text in any encoding, with the same characters spelled by its bytes.
+        picture = b"GIF89a" + bytes(range(256)) * 16
+        picture += hidden.encode("utf-16-le") + hidden.encode("utf-8")
+        (repo / "docs" / "demo.gif").write_bytes(picture)
+        assert targets.inspect(ws, target) == []  # in the working tree
+        git(repo, "add", "docs/demo.gif")
+        assert targets.inspect(ws, target) == []  # staged
+        git(repo, "commit", "-q", "-m", "demo")
+        assert targets.inspect(ws, target) == []  # committed, not pushed
+        # What such a file holds besides is still read.
+        (repo / "docs" / "demo.gif").write_bytes(picture + SECRET_TALK.encode())
+        (leak,) = targets.inspect(ws, target)
+        assert "quotes notes above the 'client' audience" in leak
+
+    def test_each_quotation_is_named_by_file_and_by_the_copys_own_words(
+        self, ws: Workspace, repo: Path
+    ) -> None:
+        target = self.target(ws, repo)
+        assert targets.quotations(ws, target) == []
+        said = SECRET_TALK.rstrip(".").lower()
+        (repo / "docs" / "arch.md").write_text(f"# A\n\n{SECRET_TALK}\n", "utf-8")
+        (repo / "docs" / "more.md").write_text(
+            f"Before. {SECRET_TALK} After.\n\nNothing else here.\n", "utf-8"
+        )
+        assert targets.quotations(ws, target) == [
+            f'docs/arch.md: "{said}" (1 note(s))',
+            f'docs/more.md: "{said}" (1 note(s))',
+        ]
+
+    def test_what_the_owner_accepted_is_not_reported_again_and_new_text_is(
+        self, ws: Workspace, repo: Path
+    ) -> None:
+        target = self.target(ws, repo)
+        said = SECRET_TALK.rstrip(".").lower()
+        (repo / "docs" / "arch.md").write_text(f"# A\n\n{SECRET_TALK}\n", "utf-8")
+        assert len(targets.inspect(ws, target)) == 1
+        assert targets.accept(ws, target) == [f'docs/arch.md: "{said}"']
+        assert targets.state(ws, "docs")["accepted"] == [said]
+        assert targets.inspect(ws, target) == []
+        assert targets.quotations(ws, target) == []
+        assert targets.accept(ws, target) == []  # nothing new: the record stays
+        other = "The renewal is priced at forty one thousand and stays unannounced."
+        bronze.capture(
+            ws,
+            other.encode(),
+            channel="meeting",
+            external_id="renewal",
+            filename="n.md",
+            sensitivity="restricted",
+        )
+        bronze.normalize(ws)
+        (repo / "docs" / "arch.md").write_text(
+            f"# A\n\n{SECRET_TALK}\n\n{other}\n", "utf-8"
+        )
+        (place,) = targets.quotations(ws, target)
+        assert place.startswith('docs/arch.md: "the renewal is priced at forty one')
+        assert len(targets.inspect(ws, target)) == 1
+
     def test_too_many_unpushed_commits_is_said_not_hidden(
         self, ws: Workspace, repo: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -1,0 +1,88 @@
+{
+  "title": "Everything goes in once; every answer comes out with its source",
+  "direction": "LR",
+  "layout": "columns",
+  "groups": [
+    { "id": "in", "title": "What your project produces" },
+    {
+      "id": "brain",
+      "title": "Your brain: markdown in a folder",
+      "pill": "Private by default"
+    },
+    { "id": "out", "title": "What comes out" }
+  ],
+  "nodes": [
+    {
+      "id": "drop",
+      "label": "Files you drop",
+      "sub": "notes, PDFs, folders",
+      "icon": "folder",
+      "group": "in"
+    },
+    {
+      "id": "sess",
+      "label": "Agent sessions",
+      "sub": "Claude Code, Codex",
+      "icon": "chat",
+      "group": "in"
+    },
+    {
+      "id": "research",
+      "label": "Research runs",
+      "sub": "researchkit",
+      "icon": "globe",
+      "group": "in"
+    },
+    {
+      "id": "raw",
+      "label": "Raw",
+      "sub": "originals, never edited",
+      "icon": "lock",
+      "group": "brain"
+    },
+    {
+      "id": "wiki",
+      "label": "Wiki",
+      "sub": "cited notes",
+      "icon": "document",
+      "group": "brain",
+      "accent": true
+    },
+    {
+      "id": "ask",
+      "label": "Cited answers",
+      "sub": "for you and agents",
+      "icon": "search",
+      "group": "out"
+    },
+    {
+      "id": "targets",
+      "label": "Docs and reports",
+      "sub": "updated in your repos",
+      "icon": "branch",
+      "group": "out"
+    },
+    {
+      "id": "skills",
+      "label": "Public skills",
+      "sub": "skillskit",
+      "icon": "package",
+      "group": "out"
+    }
+  ],
+  "edges": [
+    { "from": "drop", "to": "raw", "step": 1 },
+    { "from": "sess", "to": "raw", "step": 1 },
+    { "from": "research", "to": "raw", "step": 1 },
+    { "from": "raw", "to": "wiki", "step": 2 },
+    { "from": "wiki", "to": "ask", "step": 3 },
+    { "from": "wiki", "to": "targets", "step": 4 },
+    { "from": "wiki", "to": "skills", "step": 4 }
+  ],
+  "steps": {
+    "1": "Capture",
+    "2": "Compile, with citations",
+    "3": "Ask",
+    "4": "Publish"
+  }
+}

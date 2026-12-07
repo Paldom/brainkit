@@ -1,0 +1,35 @@
+{
+  "title": "brainkit: drop a file, get a cited answer",
+  "cols": 72,
+  "rows": 13,
+  "ps1": "$ ",
+  "steps": [
+    {
+      "cmd": "brainkit setup acme",
+      "out": [
+        "Workspace 'acme' at ~/brains/acme (this machine writes it)",
+        10,
+        "Drop files into ~/brains/acme/drop; ask your agent anything"
+      ],
+      "mark": "setup"
+    },
+    {
+      "cmd": "cp kickoff.md ~/brains/acme/drop/ && brainkit drop",
+      "out": ["~/brains/acme/drop: 1 captured"],
+      "mark": "drop"
+    },
+    {
+      "cmd": "brainkit search \"single sign-on first release\"",
+      "out": [
+        "[record 1.7] kickoff.md [2026-12-05] (**record: drop:laptop/kickoff.md**)",
+        "    We agreed to ship single sign-on in the first release."
+      ],
+      "mark": "search"
+    },
+    {
+      "cmd": "brainkit --max-sensitivity public search \"single sign-on\"",
+      "out": ["No matches."],
+      "mark": "ceiling"
+    }
+  ]
+}

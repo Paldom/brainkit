@@ -380,6 +380,55 @@ class TestChecks:
         target = targets.get(configure(ws, REPORT), "report")
         assert targets.leaks(ws, target, "three words only") == []
 
+    def test_citing_the_page_a_note_cites_is_not_quoting_the_note(
+        self, ws: Workspace
+    ) -> None:
+        page = "https://example.org/blog/what-we-learned-testing-one-design-file"
+        bronze.capture(
+            ws,
+            f"Read {page} before the review. The budget stays at nine.".encode(),
+            channel="meeting",
+            external_id="reading",
+            filename="r.md",
+            sensitivity="restricted",
+        )
+        bronze.normalize(ws)
+        target = targets.get(configure(ws, REPORT), "report")
+        assert targets.leaks(ws, target, f"Source: [the post]({page}).") == []
+        (quoted,) = targets.leaks(
+            ws, target, f"See {page}: read before the review the budget stays at nine"
+        )
+        assert quoted == bronze.record_slug("meeting", "reading")
+
+    def test_a_link_to_a_file_and_a_lone_character_are_not_words(
+        self, ws: Workspace
+    ) -> None:
+        stamp = 'datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")'
+        page = (
+            "Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) "
+            f"for the guidelines.\n\nstamp = {stamp}\n\n"
+            "We made a loss of 3 million and I told nobody yet."
+        )
+        bronze.capture(
+            ws,
+            page.encode(),
+            channel="meeting",
+            external_id="page",
+            filename="p.md",
+            sensitivity="restricted",
+        )
+        bronze.normalize(ws)
+        target = targets.get(configure(ws, REPORT), "report")
+        link = "Fixes welcome: see [CONTRIBUTING.md](CONTRIBUTING.md) for the process."
+        assert targets.leaks(ws, target, link) == []
+        assert targets.leaks(ws, target, f"written = {stamp}") == []
+        # Six words and three lone characters are not eight words; eight are.
+        assert targets.leaks(ws, target, "we made a loss of 3 million and I") == []
+        (quoted,) = targets.leaks(
+            ws, target, "made a loss of 3 million and I told nobody yet"
+        )
+        assert quoted == bronze.record_slug("meeting", "page")
+
 
 class TestSignatures:
     @pytest.mark.parametrize(

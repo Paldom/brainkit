@@ -85,7 +85,18 @@ _SIGNATURES = (
     ),
     re.compile(r"noreply@anthropic\.com", re.IGNORECASE),
 )
-_WORD = re.compile(r"\w+")
+# A lone character is not a word: the 0 in ``return 0``, the m in ``%m``, the a
+# in ``[a-z]``. Counting them lets a line of code pass for a sentence.
+_WORD = re.compile(r"\w\w+")
+# A source's address says where a passage came from; it is not the passage. The
+# target of a Markdown link is an address as well, also when it is a path.
+_URL = re.compile(r"https?://\S+|(?<=\]\()[^\s)]+")
+# Control codes and private-use code points. Text in any language has next to
+# none; an image or an archive read as text has about one in ten.
+_NOT_TEXT = re.compile(
+    r"[\x00-\x08\x0e-\x1f\x7f-\x9f\ue000-\uf8ff\U000f0000-\U0010ffff]"
+)
+_NOT_TEXT_SHARE = 0.02
 # Files that steer agents or automation. Ingested text must never reach them by
 # way of an update (that is how a planted instruction spreads), so an update
 # may change one only when the target's ``paths`` names it outright.
@@ -300,8 +311,23 @@ def _file_digest(path: Path) -> str:
     return _digest(path.read_bytes()) if path.is_file() else ""
 
 
+def _reads_as_text(text: str) -> bool:
+    """Whether decoded bytes read as text and not as an image, an archive or
+    text in another width: fewer than one character in fifty is a control code
+    or a private-use code point."""
+    return len(_NOT_TEXT.findall(text)) <= len(text) * _NOT_TEXT_SHARE
+
+
+def _legible(text: str) -> str:
+    """``text`` as the checks should see it. Bytes that are not text cannot hide
+    a character from a reader, so the code points that count as hidden are
+    dropped from them; a secret, an instruction or a quotation in those bytes is
+    still found. Text keeps everything, also when a stray byte spoils it."""
+    return text if _reads_as_text(text) else trust.visible(text)
+
+
 def _text(data: bytes) -> str:
-    return data.decode("utf-8", errors="replace")
+    return _legible(data.decode("utf-8", errors="replace"))
 
 
 # --- what there is to do ------------------------------------------------------------
@@ -575,21 +601,45 @@ def discard(target: Target, work: Path, *, run: Run = _run) -> None:
 
 
 def _shingles(text: str) -> set[tuple[str, ...]]:
-    words = [word.casefold() for word in _WORD.findall(text)]
+    words = [word.casefold() for word in _WORD.findall(_URL.sub(" ", text))]
     return {
         tuple(words[index : index + _SHINGLE])
         for index in range(len(words) - _SHINGLE + 1)
     }
 
 
-def leaks(ws: Workspace, target: Target, added: str) -> list[str]:
+def accepted(ws: Workspace, name: str) -> frozenset[tuple[str, ...]]:
+    """The runs of words the owner has read and accepted for a target
+    (``targets NAME --check --accept``): a line of code, a list of names from a
+    standard, a licence, which a more sensitive note happens to hold as well."""
+    listed = state(ws, name).get("accepted")
+    phrases = listed if isinstance(listed, list) else []
+    return frozenset(
+        shingle
+        for phrase in phrases
+        if isinstance(phrase, str)
+        for shingle in _shingles(phrase)
+    )
+
+
+def leaks(
+    ws: Workspace,
+    target: Target,
+    added: str,
+    known: frozenset[tuple[str, ...]] = frozenset(),
+) -> list[str]:
     """Notes above the target's audience whose words appear in ``added``.
 
     Any run of eight consecutive words shared with a more sensitive note counts:
     that is a quotation, not a coincidence. A paraphrase is not caught here; it
     is prevented upstream, by the ceiling the updating agent reads through.
+    An address (``https://…``) is left out on both sides: citing the page a note
+    also cites quotes nothing, and its slug alone is eight words long. A name
+    that must not appear in an address either belongs in ``forbid``. The target
+    of a Markdown link is an address too, and a lone character is no word, so
+    ``a`` and ``I`` do not count toward the eight either.
     """
-    mine = _shingles(added)
+    mine = _shingles(added) - known
     if not mine:
         return []
     ceiling = sensitivity_rank(target.audience)
@@ -690,10 +740,15 @@ def _drifted(target: Target, work: Path, files: Sequence[str]) -> list[str]:
 
 
 def _content_problems(
-    ws: Workspace, target: Target, added: str, said: str = ""
+    ws: Workspace,
+    target: Target,
+    added: str,
+    said: str = "",
+    known: frozenset[tuple[str, ...]] = frozenset(),
 ) -> list[str]:
     """What is wrong with text that is about to leave for a target: ``added``
-    (what the files gain) and ``said`` (messages and names that go with it)."""
+    (what the files gain) and ``said`` (messages and names that go with it).
+    ``known`` holds the runs of words the owner has accepted as no quotation."""
     problems = [
         f"the change carries a generator's signature: {line!r}"
         for line in signatures(added)[:3]
@@ -710,7 +765,7 @@ def _content_problems(
         for term in target.forbid
         if _words(term).strip() and _words(term) in spoken
     ]
-    leaked = leaks(ws, target, outgoing)
+    leaked = leaks(ws, target, outgoing, known)
     if leaked:
         problems.append(
             f"the change or its summary quotes notes above the {target.audience!r} "
@@ -783,24 +838,24 @@ def _any_text(data: bytes) -> str:
     text = _text(data)
     if b"\x00" in data:
         for encoding in ("utf-16-le", "utf-16-be"):
-            text += "\n" + data.decode(encoding, errors="replace")
+            text += "\n" + _legible(data.decode(encoding, errors="replace"))
     return text
 
 
-def inspect(ws: Workspace, target: Target, *, run: Run = _run) -> list[str]:
-    """Check the owner's OWN copy of a target before it is pushed.
-
-    Everything a push would publish is read from the commits themselves: each
-    commit the remote does not have yet (all of them when there is no remote),
-    the files it touched, as that commit has them, and its message. Text added
-    in one unpushed commit and removed in the next is still published, so it
-    still counts. Then what is staged, and what is only in the working tree.
-    The same content rules an update is held to, for work done by hand or in
-    an agent session. A file target is read whole.
-    """
-    problems = [audience_problem(target, run)]
-    added: list[str] = []
+def _unpushed(
+    target: Target, run: Run
+) -> tuple[list[str], list[tuple[str, str]], list[str]]:
+    """What a push of the owner's copy would publish: problems seen while
+    reading it, the text each file gains (by name), and the names and messages
+    that go with it."""
+    problems: list[str] = []
+    parts: list[tuple[str, str]] = []
     said: list[str] = []
+
+    def gains(name: str, old: str, new: str) -> None:
+        parts.append((name, "\n".join(_new_lines(old, new))))
+        said.append(name)
+
     if target.via == "git":
         top = Path(_git(target, run, "rev-parse", "--show-toplevel"))
 
@@ -809,7 +864,7 @@ def inspect(ws: Workspace, target: Target, *, run: Run = _run) -> list[str]:
 
         def blob(spec: str) -> str:
             shown = run(["git", "cat-file", "blob", spec], top, target.quiet)
-            return shown.stdout if shown.returncode == 0 else ""
+            return _legible(shown.stdout) if shown.returncode == 0 else ""
 
         def names(listing: str) -> list[str]:
             return sorted({name for name in listing.split("\0") if name})
@@ -824,8 +879,7 @@ def inspect(ws: Workspace, target: Target, *, run: Run = _run) -> list[str]:
         tree = ("diff-tree", "--root", "-m", "-r", "--no-commit-id", "--name-only")
         for commit in commits[:_MAX_INSPECTED]:
             for name in names(git(*tree, "--no-renames", "-z", commit)):
-                added += _new_lines(blob(f"{commit}^:{name}"), blob(f"{commit}:{name}"))
-                said.append(name)
+                gains(name, blob(f"{commit}^:{name}"), blob(f"{commit}:{name}"))
         messages = git("log", f"--max-count={_MAX_INSPECTED}", "--format=%B", span)
         said.append(messages)
         problems += [
@@ -834,16 +888,14 @@ def inspect(ws: Workspace, target: Target, *, run: Run = _run) -> list[str]:
         ]
         staged = git("diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD")
         for name in names(staged):
-            added += _new_lines(blob(f"HEAD:{name}"), blob(f":{name}"))
-            said.append(name)
+            gains(name, blob(f"HEAD:{name}"), blob(f":{name}"))
         loose = git("diff", "--name-only", "--no-renames", "-z")
         loose += "\0" + git("ls-files", "--others", "--exclude-standard", "-z")
         for name in names(loose):
             path = top / name
             if path.is_symlink() or not path.is_file():
                 continue
-            added += _new_lines(blob(f":{name}"), _any_text(path.read_bytes()))
-            said.append(name)
+            gains(name, blob(f":{name}"), _any_text(path.read_bytes()))
     else:
         root = target.where
         paths = [root] if target.single_file else sorted(root.rglob("*"))
@@ -852,10 +904,98 @@ def inspect(ws: Workspace, target: Target, *, run: Run = _run) -> list[str]:
                 path.name if target.single_file else path.relative_to(root).as_posix()
             )
             if path.is_file() and not path.is_symlink() and _in_scope(target, relative):
-                added.append(_any_text(path.read_bytes()))
+                parts.append((relative, _any_text(path.read_bytes())))
                 said.append(relative)
-    problems += _content_problems(ws, target, "\n".join(added), "\n".join(said))
+    return problems, parts, said
+
+
+def inspect(ws: Workspace, target: Target, *, run: Run = _run) -> list[str]:
+    """Check the owner's OWN copy of a target before it is pushed.
+
+    Everything a push would publish is read from the commits themselves: each
+    commit the remote does not have yet (all of them when there is no remote),
+    the files it touched, as that commit has them, and its message. Text added
+    in one unpushed commit and removed in the next is still published, so it
+    still counts. Then what is staged, and what is only in the working tree.
+    The same content rules an update is held to, for work done by hand or in
+    an agent session. A file target is read whole.
+    """
+    problems = [audience_problem(target, run)]
+    found, parts, said = _unpushed(target, run)
+    added = "\n".join(text for _, text in parts)
+    known = accepted(ws, target.name)
+    problems += found
+    problems += _content_problems(ws, target, added, "\n".join(said), known)
     return [problem for problem in problems if problem]
+
+
+def _quoted(ws: Workspace, target: Target, run: Run) -> list[tuple[str, str, int]]:
+    """Each place where the owner's copy quotes a note above the audience: the
+    file, the words as the copy has them, and in how many notes they occur.
+    A run that starts in one file and ends in the next is listed under the
+    first. Runs the owner has accepted are left out."""
+    _, parts, said = _unpushed(target, run)
+    parts.append(("names and commit messages", "\n".join(said)))
+    words: list[str] = []
+    origin: list[int] = []
+    for index, (_, text) in enumerate(parts):
+        found = [word.casefold() for word in _WORD.findall(_URL.sub(" ", text))]
+        words += found
+        origin += [index] * len(found)
+    known = accepted(ws, target.name)
+    starts: dict[tuple[str, ...], list[int]] = {}
+    for start in range(len(words) - _SHINGLE + 1):
+        shingle = tuple(words[start : start + _SHINGLE])
+        if shingle not in known:
+            starts.setdefault(shingle, []).append(start)
+    ceiling = sensitivity_rank(target.audience)
+    hits: dict[int, set[str]] = {}
+    for path, note in _iter_notes(ws.bundle, with_forgotten=True):
+        if sensitivity_rank(note.meta.get("sensitivity")) > ceiling:
+            for shingle in starts.keys() & _shingles(note.body):
+                for start in starts[shingle]:
+                    hits.setdefault(start, set()).add(path.stem)
+    places: list[tuple[str, str, int]] = []
+    queue = sorted(hits)
+    while queue:
+        first = last = queue.pop(0)
+        notes = set(hits[first])
+        while queue and queue[0] == last + 1 and origin[queue[0]] == origin[first]:
+            last = queue.pop(0)
+            notes |= hits[last]
+        quoted = " ".join(words[first : last + _SHINGLE])
+        places.append((parts[origin[first]][0], quoted, len(notes)))
+    return places
+
+
+def quotations(ws: Workspace, target: Target, *, run: Run = _run) -> list[str]:
+    """Where the owner's copy quotes a note above the target's audience: one
+    line for each place, with the file and the words as the copy has them.
+
+    ``inspect`` names the notes; this names what to reword. The words printed
+    come from the copy, so nothing is shown that is not already in it.
+    """
+    return [
+        f'{where}: "{quoted}" ({count} note(s))'
+        for where, quoted, count in _quoted(ws, target, run)
+    ]
+
+
+def accept(ws: Workspace, target: Target, *, run: Run = _run) -> list[str]:
+    """Record every quotation the owner's copy holds now as read and accepted,
+    and return the lines that were added. Later checks leave those runs of
+    words out and report only what is new. This is the owner's decision, made
+    after reading what ``quotations`` lists: it is for words that cannot be
+    said another way, never for a passage that could be reworded."""
+    places = _quoted(ws, target, run)
+    listed = state(ws, target.name).get("accepted")
+    before = (
+        [p for p in listed if isinstance(p, str)] if isinstance(listed, list) else []
+    )
+    fresh = sorted({quoted for _, quoted, _ in places} - set(before))
+    if fresh:
+        save_state(ws, target.name, accepted=sorted({*before, *fresh}))
+    return [f'{where}: "{quoted}"' for where, quoted, _ in places]
 
 
 def verify(

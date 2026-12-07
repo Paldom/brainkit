@@ -20,7 +20,7 @@ from brainkit.brain import (
     verify,
 )
 from brainkit.cli import main
-from brainkit.trust import labels, literals, locators, scan, ungrounded
+from brainkit.trust import labels, literals, locators, scan, ungrounded, visible
 
 
 def _material(title: str, url: str, body: str) -> str:
@@ -89,6 +89,10 @@ class TestHygiene:
     def test_smuggling_is(self) -> None:
         assert labels("x \U000e0049\U000e0047\U000e004e y") == ("hidden-chars",)
         assert labels("abc‮def") == ("hidden-chars",)
+
+    def test_bytes_that_are_not_text_lose_them(self) -> None:
+        assert visible("ab\u202ec\u200b\U000e0049d\ufeff") == "abcd"
+        assert labels(visible("abc\u202edef")) == ()
 
     def test_secret_is_never_echoed(self) -> None:
         (flag,) = scan("token ghp_" + "a" * 36)

@@ -312,6 +312,22 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
             "audience, no forbidden term, no credential, no generator's signature"
         ),
     )
+    aims.add_argument(
+        "--why",
+        action="store_true",
+        help=(
+            "With --check: for each quotation, the file and the words as your "
+            "copy has them, so you know what to reword"
+        ),
+    )
+    aims.add_argument(
+        "--accept",
+        action="store_true",
+        help=(
+            "With --check: record the quotations --why lists as read and "
+            "accepted (words with one way to say them); later checks report new ones"
+        ),
+    )
     aims.add_argument("--json", action="store_true")
 
     follow = sub.add_parser(
@@ -1238,9 +1254,20 @@ def _targets(args: argparse.Namespace, ws: Workspace) -> int:
         return 0
     target = targets.get(ws, args.name)
     if args.check:
+        if args.accept:
+            if not ws.is_writer:
+                _warn(f"Error: targets are tracked on the writer ({ws.writer})")
+                return 1
+            taken = targets.accept(ws, target)
+            for place in taken:
+                _warn(f"    accepted {place}")
+            _say(f"{target.name}: {len(taken)} quotation(s) accepted as read")
         problems = targets.inspect(ws, target)
         for problem in problems:
             _warn(f"  {problem}")
+        if args.why and any("quotes notes above" in problem for problem in problems):
+            for place in targets.quotations(ws, target):
+                _warn(f"    {place}")
         _say(
             f"{target.name}: {len(problems)} problem(s); do not push it as it is"
             if problems

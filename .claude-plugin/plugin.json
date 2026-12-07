@@ -1,6 +1,6 @@
 {
   "name": "brainkit",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Portable, cited agent brain: Git-native markdown notes with gated writes, lexical retrieval with abstention, trust labels and an MCP server. Sessions in a linked project find its brain by themselves.",
   "author": { "name": "Paldom" },
   "homepage": "https://github.com/Paldom/brainkit",

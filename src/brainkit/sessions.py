@@ -436,9 +436,9 @@ def _git_state(cwd: Path, run: Run) -> tuple[str, str, bool]:
 
 def _forgotten(ws: Workspace, session_id: str) -> bool:
     from brainkit import bronze
-    from brainkit.brain import forgotten
+    from brainkit.brain import hidden
 
-    return bronze.record_slug(RECORD_CHANNEL, session_id) in forgotten(ws.bundle)
+    return bronze.record_slug(RECORD_CHANNEL, session_id) in hidden(ws.bundle)
 
 
 def capture(

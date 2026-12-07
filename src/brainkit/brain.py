@@ -2486,19 +2486,32 @@ def _ingest_note_files(
     everything = _iter_notes(brain_dir, with_forgotten=True)
     owner = _owning_workspace(brain_dir)
     intake = owner.text("intake", "sensitivity") if owner is not None else ""
-    gone = forgotten(brain_dir)
+    # The forgotten notes, and the ids forgotten notes used to have. Not such
+    # an id when a note on file has it now: that is another note.
+    here = {(n.meta.get("slug") or p.stem) for p, n in everything}
+    own = hidden(brain_dir)
+    gone = own | (forgotten(brain_dir) - here)
+    visible = here - own
     # A forgotten note is also forgotten under the ids it used to have: a page
     # may still cite it by one of those.
     # (Recorded under the note's CURRENT id, `former`, which is the one an
     # undo names.)
-    former = {
-        old: now
-        for old, now in _alias_map(
-            {(n.meta.get("slug") or p.stem): (p, n) for p, n in everything}
-        ).items()
-        # (An id that is forgotten in its own right keeps its own name.)
-        if now in gone and old not in gone
-    }
+    # (Every forgotten note that names the id, not only the first.)
+    former: dict[str, set[str]] = {}
+    for its_path, it in everything:
+        now = it.meta.get("slug") or its_path.stem
+        aliases = _read_list(it.meta.get("aliases", "")) if now in gone else []
+        for old in map(_ref_slug, aliases):
+            if old and old not in visible:
+                former.setdefault(old, set()).add(now)
+    # (After a purge no note on file says whose id it was: the list does. When
+    # the two name different notes, the page is held for both.)
+    for old, (_own, owners) in _forgotten_rows(brain_dir).items():
+        if old not in visible and own.intersection(owners):
+            former.setdefault(old, set()).update(own.intersection(owners))
+    # (An id that is also a forgotten note in its own right stays itself too.)
+    for old in former.keys() & own:
+        former[old].add(old)
     gone |= set(former)
     undone = released(brain_dir)
     elsewhere = {
@@ -2674,11 +2687,19 @@ def _ingest_note_files(
         lost = sorted(
             {
                 *(
-                    former.get(name, name)
+                    now
                     for name in (*derives[slug], *before)
                     if name in gone
+                    for now in former.get(name, {name})
                 ),
                 *(name for name in remembered if name not in back),
+                # (What the import itself states counts only while it is true.)
+                *(
+                    now
+                    for name in map(_ref_slug, _as_list(meta.get(FORGOTTEN_SOURCES)))
+                    if name in gone
+                    for now in former.get(name, {name})
+                ),
             }
         )
         meta.pop(FORGOTTEN_SOURCES, None)  # brainkit's to say, never an author's
@@ -2742,12 +2763,12 @@ def _ingest_note_files(
                     meta["aliases"] = _union(meta.get("aliases"), [prior.stem])
                 # (Which forgotten notes a page was built from is brainkit's
                 # to record, never an import's to claim.)
-                meta.pop(FORGOTTEN_SOURCES, None)
+                stated = _as_list(meta.pop(FORGOTTEN_SOURCES, None))
                 # What brainkit recorded on the page this was, and on the
                 # source note it merges into, goes with it.
                 recorded = sorted(
                     {
-                        former.get(_ref_slug(name), _ref_slug(name))
+                        now
                         for earlier in (note_path, prior)
                         if earlier is not None and earlier.is_file()
                         for field in (FORGOTTEN_SOURCES, "derived_from")
@@ -2757,10 +2778,37 @@ def _ingest_note_files(
                         # (All it remembered; of what it was built from, what
                         # is forgotten now.)
                         if field == FORGOTTEN_SOURCES or _ref_slug(name) in gone
+                        for now in former.get(_ref_slug(name), {_ref_slug(name)})
+                    }
+                    # ... and what this import itself says it is built from
+                    # (or was: a claim counts only for an id that IS forgotten).
+                    | {
+                        now
+                        for name in (*_as_list(meta.get("derived_from")), *stated)
+                        if _ref_slug(name) in gone
+                        for now in former.get(_ref_slug(name), {_ref_slug(name)})
                     }
                 )
                 if recorded:
                     meta[FORGOTTEN_SOURCES] = recorded
+                    # As for any page built from a forgotten note: it keeps the
+                    # label it had (applied just below), or gets the strictest.
+                    held = max(
+                        (
+                            sensitivity_rank(
+                                _typed_meta(earlier.read_text(encoding="utf-8")).get(
+                                    "sensitivity"
+                                )
+                            )
+                            for earlier in (note_path, prior)
+                            if earlier is not None and earlier.is_file()
+                        ),
+                        default=-1,
+                    )
+                    floor = min(held, len(SENSITIVITIES) - 1)
+                    floor = floor if floor >= 0 else len(SENSITIVITIES) - 1
+                    if sensitivity_rank(meta.get("sensitivity")) < floor:
+                        meta["sensitivity"] = SENSITIVITIES[floor]
                 # An import never makes a note less private than it is: that
                 # is the owner's to say (`brainkit label`). Neither the source
                 # note it merges into, nor the page it was before it had a url.
@@ -3018,7 +3066,7 @@ def released(brain_dir: Path) -> frozenset[str]:
     if _owning_workspace(brain_dir) is None:
         return frozenset()
     return frozenset(
-        slug for slug, gone in _forgotten_rows(brain_dir).items() if not gone
+        slug for slug, (gone, _f) in _forgotten_rows(brain_dir).items() if gone is False
     )
 
 
@@ -3031,17 +3079,38 @@ def forgotten(brain_dir: Path) -> frozenset[str]:
     has the list, whether or not its bytes were purged yet. A bare bundle
     forgets nothing.
     """
-    return frozenset(slug for slug, gone in _forgotten_rows(brain_dir).items() if gone)
+    rows = _forgotten_rows(brain_dir)
+    own = {slug for slug, (gone, _names) in rows.items() if gone}
+    # ... and the ids a forgotten note used to have, for as long as any note
+    # that had the id is forgotten. (Derived, never stored: an undo and a
+    # forgetting again cannot lose it.)
+    return frozenset(
+        own | {slug for slug, (_g, names) in rows.items() if own.intersection(names)}
+    )
 
 
-def _forgotten_rows(brain_dir: Path) -> dict[str, bool]:
-    """Every id a machine's list names -> whether the latest word forgets it."""
+def hidden(brain_dir: Path) -> frozenset[str]:
+    """The forgotten notes themselves: what no reader is shown. Not the ids a
+    forgotten note used to have: such an id is remembered for the checks that
+    protect an audience, but a note that has that id NOW is its own note."""
+    return frozenset(
+        slug for slug, (gone, _names) in _forgotten_rows(brain_dir).items() if gone
+    )
+
+
+def _forgotten_rows(
+    brain_dir: Path,
+) -> dict[str, tuple[bool | None, tuple[str, ...]]]:
+    """Every id a machine's list names -> (whether the latest word forgets the
+    note with that id, every note the lists say once had it as a former id).
+    The names are only ever added to; whether one counts is its own row's say."""
     from brainkit import workspace
 
     root = workspace.find_root(brain_dir.resolve().parent)
     if root is None:
         return {}
     latest: dict[str, tuple[str, bool]] = {}
+    names: dict[str, set[str]] = {}
     for path in sorted(root.glob(f"{workspace.STATE_DIRNAME}/*/{FORGOTTEN_FILENAME}")):
         try:
             rows = json.loads(path.read_text(encoding="utf-8"))
@@ -3053,7 +3122,16 @@ def _forgotten_rows(brain_dir: Path) -> dict[str, bool]:
             said = (str(row.get("at") or ""), row.get("forgotten") is not False)
             if slug not in latest or said[0] >= latest[slug][0]:
                 latest[slug] = said
-    return {slug: gone for slug, (_at, gone) in latest.items()}
+            of = row.get("former_of")
+            names.setdefault(slug, set()).update(
+                map(str, of if isinstance(of, list) else [of] if of else [])
+            )
+    # (An undated "not forgotten" is no word at all, None: a row that only
+    # records former ids. Not an undo.)
+    return {
+        slug: (gone or (False if at else None), tuple(sorted(names[slug])))
+        for slug, (at, gone) in latest.items()
+    }
 
 
 def _within_ceiling(note: Note) -> bool:
@@ -3094,7 +3172,7 @@ def _iter_notes(
     ]
     if _READ_CEILING[0]:
         found = [(path, note) for path, note in found if _within_ceiling(note)]
-    gone = frozenset() if with_forgotten else forgotten(brain_dir)
+    gone = frozenset() if with_forgotten else hidden(brain_dir)
     if gone:
         found = [
             (path, note)

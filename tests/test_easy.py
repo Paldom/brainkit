@@ -33,10 +33,12 @@ from brainkit import workspace as wsp
 from brainkit.brain import (
     WriterBusyError,
     forgotten,
+    hidden,
     ingest_notes,
     ingest_research_project,
     job_window,
     read_note,
+    released,
     search,
     set_read_ceiling,
 )
@@ -578,6 +580,249 @@ class TestForget:
         ingest_notes(fresh, ws.bundle, namespace="gold")
         (new,) = [p for p in notes_in(ws.bundle / "notes" / "subjects") if p != filed]
         assert 'sensitivity: "restricted"' in new.read_text("utf-8")
+
+    def test_a_forgotten_notes_former_ids_are_forgotten_with_it(
+        self, ws: Workspace, tmp_path: Path
+    ) -> None:
+        second = keep(ws, "Security approved it.", external_id="review")
+        plain = ws.bundle / "notes" / "imported" / "january.md"
+        plain.parent.mkdir(parents=True, exist_ok=True)
+        plain.write_text(
+            '---\ntitle: "January"\nsensitivity: "restricted"\n'
+            f'aliases: ["jan", "{second}"]\n---\n\nThe January plan.\n'
+        )
+        # (Forgotten before former ids were recorded: the list names it alone.)
+        ws.state.mkdir(parents=True, exist_ok=True)
+        (ws.state / "forgotten.json").write_text(
+            json.dumps(
+                {"january": {"at": "2026-12-01T00:00:00+00:00", "forgotten": True}}
+            )
+        )
+        assert forgotten(ws.bundle) == {"january"}
+        # Forgetting it again adds them. (The list names every one, also an id
+        # another note has now; that note stays an ordinary, visible note.)
+        assert curate.forget(ws, ["january"]) == []
+        assert forgotten(ws.bundle) == {"january", "jan", second}
+        assert hidden(ws.bundle) == {"january"} and search(ws.bundle, "approved")
+        # (Such a row is no word on the note that has the id: undated, so any
+        # real forget or undo of that note, from any machine, outranks it.)
+        rows = json.loads((ws.state / "forgotten.json").read_text("utf-8"))
+        assert rows[second] == {"at": "", "forgotten": False, "former_of": ["january"]}
+        assert second not in released(ws.bundle)  # and it is not an undo
+        (ws.state / "forgotten.json").write_text(
+            json.dumps(
+                {"january": {"at": "2026-12-01T00:00:00+00:00", "forgotten": True}}
+            )
+        )
+        curate.purge(ws)  # ... and so does the purge, before the file goes
+        assert not plain.exists() and "jan" in forgotten(ws.bundle)
+        # After the purge, a page citing the old id is still held back ...
+        page = tmp_path / "summary.md"
+        page.write_text(
+            f'---\ntitle: "Summary"\ntype: "subject"\nsensitivity: "public"\n'
+            f'derived_from: ["jan", "{second}"]\n---\n\nA summary.\n'
+        )
+        ingest_notes(page, ws.bundle, namespace="gold")
+        (filed,) = notes_in(ws.bundle / "notes" / "subjects")
+        assert 'sensitivity: "restricted"' in filed.read_text("utf-8")
+        # (Under the note's current id, the one an undo names.)
+        assert 'forgotten_sources: ["january"' in filed.read_text("utf-8")
+        with pytest.raises(curate.CurateError, match="which you asked to forget"):
+            curate.label(ws, filed.stem, "public")
+        # ... and so is one filed by its address.
+        web = tmp_path / "web.md"
+        web.write_text(
+            '---\ntitle: "Web"\nurl: https://w.test/jan\nsensitivity: "public"\n'
+            'derived_from: ["jan"]\n---\n\nA page about the January plan.\n'
+        )
+        (source,) = ingest_notes(web, ws.bundle).written
+        text = source.read_text("utf-8")
+        assert 'sensitivity: "restricted"' in text and '["jan"]' in text
+
+    def test_a_new_note_under_a_forgotten_notes_old_id_is_its_own_note(
+        self, ws: Workspace
+    ) -> None:
+        folder = ws.bundle / "notes" / "imported"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "notes-2026.md").write_text(
+            '---\ntitle: "Notes 2026"\naliases: ["notes"]\n---\n\nOld text.\n'
+        )
+        curate.forget(ws, ["notes-2026"])
+        (folder / "notes.md").write_text('---\ntitle: "Notes"\n---\n\nA zebra page.\n')
+        assert search(ws.bundle, "zebra")  # visible: it has that id now
+        assert curate.waiting(ws) == ["notes-2026"]
+        # A page built from it is built from an ordinary note.
+        (folder / "about.md").write_text(
+            '---\ntitle: "About"\nsensitivity: "internal"\nderived_from: ["notes"]\n---\n\nx\n'
+        )
+        assert curate.label(ws, "about", "public") == "about is now public"
+        curate.purge(ws)
+        assert (folder / "notes.md").is_file()
+        # And it can be forgotten in its own right.
+        time.sleep(1.1)
+        assert curate.forget(ws, ["notes"]) == ["notes"]
+        assert search(ws.bundle, "zebra") == [] and curate.waiting(ws) == ["notes"]
+        assert bronze.settle_forgotten(ws)  # and the indexes follow
+
+    def test_undoing_brings_the_former_ids_back_too(self, ws: Workspace) -> None:
+        plain = ws.bundle / "notes" / "imported" / "january.md"
+        plain.parent.mkdir(parents=True, exist_ok=True)
+        plain.write_text('---\ntitle: "January"\naliases: ["jan"]\n---\n\nText.\n')
+        curate.forget(ws, ["january"])
+        time.sleep(1.1)
+        curate.forget(ws, ["january"], undo=True)
+        assert forgotten(ws.bundle) == frozenset()
+
+    def test_a_page_citing_a_former_id_is_released_by_the_undo(
+        self, ws: Workspace, tmp_path: Path
+    ) -> None:
+        second = keep(ws, "Security approved it.", external_id="review")
+        curate.label(ws, second, "public")
+        plain = ws.bundle / "notes" / "imported" / "january.md"
+        plain.parent.mkdir(parents=True, exist_ok=True)
+        plain.write_text(
+            '---\ntitle: "January"\nsensitivity: "public"\naliases: ["jan"]\n---\n\nText.\n'
+        )
+        curate.forget(ws, ["january"])
+        page = tmp_path / "summary.md"
+        page.write_text(
+            f'---\ntitle: "Summary"\ntype: "subject"\nsensitivity: "public"\n'
+            f'derived_from: ["jan", "{second}"]\n---\n\nA summary.\n'
+        )
+        ingest_notes(page, ws.bundle, namespace="gold")
+        (filed,) = notes_in(ws.bundle / "notes" / "subjects")
+        text = filed.read_text("utf-8")
+        # Recorded under the note's current id, which is what an undo names.
+        assert '["january"]' in text and 'sensitivity: "restricted"' in text
+        time.sleep(1.1)
+        curate.forget(ws, ["january"], undo=True)
+        assert curate.label(ws, filed.stem, "public") == f"{filed.stem} is now public"
+
+    def test_a_note_filed_again_without_its_old_ids_is_undone_with_them(
+        self, ws: Workspace
+    ) -> None:
+        plain = ws.bundle / "notes" / "imported" / "january.md"
+        plain.parent.mkdir(parents=True, exist_ok=True)
+        plain.write_text('---\ntitle: "January"\naliases: ["jan"]\n---\n\nText.\n')
+        curate.forget(ws, ["january"])
+        curate.purge(ws)
+        plain.write_text('---\ntitle: "January"\n---\n\nText.\n')  # no aliases now
+        time.sleep(1.1)
+        curate.forget(ws, ["january"], undo=True)
+        assert forgotten(ws.bundle) == frozenset()
+        # Forgetting it again forgets them again: the list never drops a name.
+        time.sleep(1.1)
+        curate.forget(ws, ["january"])
+        assert forgotten(ws.bundle) == {"january", "jan"}
+        # And a new note under the old id, forgotten and undone in its own
+        # right, does not release the id for the note that had it first.
+        (plain.parent / "jan.md").write_text('---\ntitle: "Jan"\n---\n\nNew.\n')
+        time.sleep(1.1)
+        curate.forget(ws, ["jan"])
+        time.sleep(1.1)
+        curate.forget(ws, ["jan"], undo=True)
+        (plain.parent / "jan.md").unlink()
+        assert forgotten(ws.bundle) == {"january", "jan"}
+
+    def test_an_id_two_forgotten_notes_claim_holds_a_page_for_both(
+        self, ws: Workspace, tmp_path: Path
+    ) -> None:
+        second = keep(ws, "Security approved it.", external_id="review")
+        folder = ws.bundle / "notes" / "imported"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "january.md").write_text(
+            '---\ntitle: "January"\naliases: ["jan"]\n---\n\nText.\n'
+        )
+        curate.forget(ws, ["january"])
+        curate.purge(ws)
+        # Another note has that id as a former id now, and is forgotten too.
+        (folder / "winter.md").write_text(
+            '---\ntitle: "Winter"\naliases: ["jan"]\n---\n\nText.\n'
+        )
+        time.sleep(1.1)
+        curate.forget(ws, ["winter"])
+        page = tmp_path / "summary.md"
+        page.write_text(
+            f'---\ntitle: "Summary"\ntype: "subject"\nsensitivity: "public"\n'
+            f'derived_from: ["jan", "{second}"]\n---\n\nA summary.\n'
+        )
+        ingest_notes(page, ws.bundle, namespace="gold")
+        (filed,) = notes_in(ws.bundle / "notes" / "subjects")
+        # Both claim the id, so the page is held for both ...
+        assert 'forgotten_sources: ["january", "winter"]' in filed.read_text("utf-8")
+        # ... and undoing one does not release the id the list gave the other.
+        time.sleep(1.1)
+        curate.forget(ws, ["winter"], undo=True)
+        assert forgotten(ws.bundle) == {"january", "jan"}
+        with pytest.raises(curate.CurateError, match="which you asked to forget"):
+            curate.label(ws, filed.stem, "public")
+
+    def test_two_forgotten_notes_on_file_with_one_old_id_both_hold_a_page(
+        self, ws: Workspace, tmp_path: Path
+    ) -> None:
+        second = keep(ws, "Security approved it.", external_id="review")
+        folder = ws.bundle / "notes" / "imported"
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in ("january", "winter"):
+            (folder / f"{name}.md").write_text(
+                f'---\ntitle: "{name}"\naliases: ["jan"]\n---\n\nText.\n'
+            )
+        curate.forget(ws, ["january", "winter"])
+        page = tmp_path / "summary.md"
+        page.write_text(
+            f'---\ntitle: "Summary"\ntype: "subject"\nsensitivity: "public"\n'
+            f'derived_from: ["jan", "{second}"]\n---\n\nA summary.\n'
+        )
+        ingest_notes(page, ws.bundle, namespace="gold")
+        (filed,) = notes_in(ws.bundle / "notes" / "subjects")
+        assert 'forgotten_sources: ["january", "winter"]' in filed.read_text("utf-8")
+        # The list names both, so the id outlives a purge of one and an undo
+        # of the other ...
+        curate.purge(ws, ["january"])
+        time.sleep(1.1)
+        curate.forget(ws, ["winter"], undo=True)
+        assert forgotten(ws.bundle) == {"january", "jan"}
+        with pytest.raises(curate.CurateError, match="which you asked to forget"):
+            curate.label(ws, filed.stem, "public")
+        # ... and forgetting that one again adds its name back.
+        time.sleep(1.1)
+        curate.forget(ws, ["winter"])
+        rows = json.loads((ws.state / "forgotten.json").read_text("utf-8"))
+        assert rows["jan"]["former_of"] == ["january", "winter"]
+
+    def test_one_purge_of_a_note_and_the_note_with_its_old_id(
+        self, ws: Workspace, tmp_path: Path
+    ) -> None:
+        second = keep(ws, "Security approved it.", external_id="review")
+        folder = ws.bundle / "notes" / "imported"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "jan.md").write_text('---\ntitle: "Jan"\n---\n\nText.\n')
+        (folder / "january.md").write_text(
+            '---\ntitle: "January"\naliases: ["jan"]\n---\n\nText.\n'
+        )
+        curate.forget(ws, ["jan", "january"])
+        # While both are on file, a page citing the id is held for both.
+        page = tmp_path / "summary.md"
+        page.write_text(
+            f'---\ntitle: "Summary"\ntype: "subject"\nsensitivity: "public"\n'
+            f'derived_from: ["jan", "{second}"]\n---\n\nA summary.\n'
+        )
+        ingest_notes(page, ws.bundle, namespace="gold")
+        (filed,) = notes_in(ws.bundle / "notes" / "subjects")
+        assert 'forgotten_sources: ["jan", "january"]' in filed.read_text("utf-8")
+        # Purged together, the id is still recorded as the second one's too.
+        curate.purge(ws)
+        rows = json.loads((ws.state / "forgotten.json").read_text("utf-8"))
+        assert rows["jan"]["former_of"] == ["january"] and rows["jan"]["forgotten"]
+        # (Whichever sorts first: here the note with the old id goes last.)
+        (folder / "winter.md").write_text('---\ntitle: "W"\n---\n\nText.\n')
+        (folder / "december.md").write_text(
+            '---\ntitle: "D"\naliases: ["winter"]\n---\n\nText.\n'
+        )
+        curate.forget(ws, ["winter", "december"])
+        curate.purge(ws)
+        rows = json.loads((ws.state / "forgotten.json").read_text("utf-8"))
+        assert rows["winter"]["former_of"] == ["december"]
 
     def test_a_damaged_list_forgets_nothing(self, ws: Workspace) -> None:
         slug = keep(ws)

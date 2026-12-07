@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-07
+
 ### Added
 
 - **`targets <name> --check --why`** says where a quotation is: the file and the
@@ -35,6 +37,20 @@ and this project adheres to
   `I`, so a quotation that holds one of them is found from nine words on. A line
   every program has (`if __name__ == "__main__":`) can still match a code sample
   in a note; that is what `--accept` is for.
+- **A forgotten note's former ids are forgotten with it.** A page that still
+  cited a renamed note by an old id was held back only while it was being
+  imported, and only until the note was purged; `label` could open it up.
+  `forget` now records the note's former ids too (and `--undo` brings them
+  back), so every check sees them, before and after a purge.
+- An import by address that is built from a forgotten note gets the same
+  treatment as any other page: it keeps the label it had, or gets the strictest.
+
+### Changed
+
+- The README leads with the big picture and the benefits, shows the terminal
+  demo after the quick start, and keeps every section in compact form. Its
+  visuals share one theme and are generated from sources in `docs/demo/` and
+  `docs/assets/`.
 
 ## [0.6.0] - 2026-12-04
 
@@ -691,7 +707,8 @@ frontmatter and regenerate the indexes.
 - Full toolchain: uv packaging, ruff, strict mypy, pytest with branch coverage,
   pre-commit, CI quality gate, and release automation.
 
-[unreleased]: https://github.com/Paldom/brainkit/compare/v0.6.0...HEAD
+[unreleased]: https://github.com/Paldom/brainkit/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/Paldom/brainkit/releases/tag/v0.7.0
 [0.6.0]: https://github.com/Paldom/brainkit/releases/tag/v0.6.0
 [0.5.1]: https://github.com/Paldom/brainkit/releases/tag/v0.5.1
 [0.5.0]: https://github.com/Paldom/brainkit/releases/tag/v0.5.0

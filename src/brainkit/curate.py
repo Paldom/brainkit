@@ -34,11 +34,13 @@ from brainkit.brain import (
     SENSITIVITIES,
     TOPICS_DIRNAME,
     _atomic_write,
+    _forgotten_rows,
     _read_list,
     _ref_slug,
     _writer_lock,
     build_index,
     forgotten,
+    hidden,
     in_job_window,
     raise_derived,
     refresh_projections,
@@ -134,23 +136,72 @@ def forget(
     reader, now; ``undo`` brings them back. Returns the ids it changed."""
     files = _files(ws)
     rows = _own(ws)
-    gone = forgotten(ws.bundle)
+    claims = _claims(ws)
+    # (A note's own row is judged by what is hidden: a note that took the id a
+    # forgotten note used to have is not forgotten, and can be.)
+    own = set(hidden(ws.bundle))
     changed: list[str] = []
+    touched = False
     for ref in refs:
         for slug in _family(resolve(ws, ref, files), files):
-            if (slug in gone) != undo:
-                continue
-            rows[slug] = {"at": _now(), "forgotten": not undo, "reason": reason}
-            changed.append(slug)
-    if changed:
+            if (slug in own) == undo:
+                rows[slug] = {"at": _now(), "forgotten": not undo, "reason": reason}
+                if claims.get(slug):  # what the id was a former id of stays on record
+                    rows[slug]["former_of"] = sorted(claims[slug])
+                own.symmetric_difference_update({slug})
+                changed.append(slug)
+            # Its former ids are forgotten with it: a page may still cite it by
+            # one, and after a purge nothing else would say that id was this
+            # note. The list only ever ADDS a note's name to such an id; the id
+            # is forgotten for as long as any note it names is, so an undo has
+            # nothing to take back.
+            for old in () if undo else _former_ids(files, slug, every=True):
+                if slug not in claims.setdefault(old, set()):
+                    claims[old].add(slug)
+                    rows[old] = _former_row(old, rows.get(old), claims)
+                    touched = True
+    if changed or touched:
         _save(ws, rows)
     return changed
+
+
+def _claims(ws: Workspace) -> dict[str, set[str]]:
+    """Each id -> the notes the lists say once had it as a former id."""
+    return {
+        old: set(names)
+        for old, (_gone, names) in _forgotten_rows(ws.bundle).items()
+        if names
+    }
+
+
+def _former_row(
+    old: str, mine: Mapping[str, object] | None, claims: Mapping[str, set[str]]
+) -> dict[str, object]:
+    """The list row for an id some forgotten note used to have: this machine's
+    row for it with the names added. It says nothing new about the note that
+    HAS the id: with no row yet, an undated one that any real word outranks."""
+    base = dict(mine) if mine else {"at": "", "forgotten": False}
+    return {**base, "former_of": sorted(claims[old])}
+
+
+def _former_ids(
+    files: Mapping[str, Path], slug: str, *, every: bool = False
+) -> list[str]:
+    """The ids a note used to have, except any that another note has now.
+    (``every``: those too. The list records them all, because which note has
+    an id changes; whoever reads the list decides by who has it THEN.)"""
+    meta = parse_note(files[slug].read_text(encoding="utf-8")).meta
+    return [
+        old
+        for old in map(_ref_slug, _read_list(meta.get("aliases", "")))
+        if old and old != slug and (every or old not in files)
+    ]
 
 
 def waiting(ws: Workspace) -> list[str]:
     """Forgotten notes whose bytes are still here."""
     files = _files(ws)
-    return sorted(slug for slug in forgotten(ws.bundle) if slug in files)
+    return sorted(slug for slug in hidden(ws.bundle) if slug in files)
 
 
 def _remove_tree(path: Path) -> None:
@@ -196,7 +247,7 @@ def sweep_forgotten_sessions(ws: Workspace) -> int:
     (forgotten, and their record is gone). A purge reaches only the machine it
     ran on; this is how the others follow, each for itself, before it sends its
     copy anywhere again."""
-    gone = forgotten(ws.bundle)
+    gone = hidden(ws.bundle)  # the sessions themselves, never an id one once had
     if not gone:
         return 0
     records = ws.bundle / NOTES_DIRNAME / RECORDS_DIRNAME
@@ -293,6 +344,15 @@ def purge(ws: Workspace, only: Sequence[str] = ()) -> list[str]:
                 continue
             path = files[slug]
             meta = parse_note(path.read_text(encoding="utf-8")).meta
+            # Before the file goes: its former ids stay forgotten after it.
+            claims, mine = _claims(ws), _own(ws)
+            late: dict[str, dict[str, object]] = {}
+            for old in _former_ids(files, slug, every=True):
+                if slug not in claims.setdefault(old, set()):
+                    claims[old].add(slug)
+                    late[old] = _former_row(old, mine.get(old), claims)
+            if late:
+                _save(ws, {**_own(ws), **late})
             for original in _originals(ws, path, meta):
                 _remove_tree(original) if original.is_dir() else original.unlink()
             path.unlink()
@@ -358,7 +418,12 @@ def label(ws: Workspace, ref: str, level: str) -> str:
                 )
             return _relabelled(ws, slug, level, report.raised)
         raise CurateError(f"{slug}: its original is not in raw/, so it keeps its label")
-    gone = forgotten(ws.bundle)
+    # The forgotten notes, and the ids forgotten notes used to have, unless a
+    # note on file has such an id now (that is another note).
+    gone = hidden(ws.bundle) | (forgotten(ws.bundle) - set(files))
+    # (Also the former ids of a forgotten note that is still on file, for a
+    # list written before former ids were recorded.)
+    gone |= {old for held in gone & set(files) for old in _former_ids(files, held)}
     remembered = list(map(_ref_slug, _read_list(meta.get(FORGOTTEN_SOURCES, ""))))
     undone = released(ws.bundle)
     back = [s for s in remembered if s in undone and s in files]

@@ -44,16 +44,19 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from email import message_from_bytes, policy
 from pathlib import Path
 
-from brainkit import sessions
+from brainkit import privacy, sessions, workspace
 from brainkit.brain import (
+    LABELS,
     NOTES_DIRNAME,
     RECORDS_DIRNAME,
     SENSITIVITIES,
+    _atomic_write,
     _frontmatter,
     _safe_slug,
     _typed_meta,
@@ -63,8 +66,9 @@ from brainkit.brain import (
     ingest_notes,
     ingest_research_project,
     outside_job,
+    sensitivity_rank,
 )
-from brainkit.workspace import INBOX_DIRNAME, Workspace
+from brainkit.workspace import INBOX_DIRNAME, STATE_DIRNAME, Workspace
 
 ENVELOPE_SCHEMA = "brainkit.capture/1"
 BATCH_SCHEMA = "brainkit.batch/1"
@@ -77,6 +81,8 @@ ENVELOPE_SUFFIX = ".envelope.json"
 # Notes a mirror forwarded for the gate; the forwarding command consumes them.
 FORWARDED_PREFIX = "notes-"
 PACK_PREFIX = "pack-"
+# In a stored pack that came from a folder the owner marked private.
+PRIVATE_PACK = ".brainkit-private"
 
 _CHANNEL = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _EXT = re.compile(r"^\.[A-Za-z0-9]{1,8}$")
@@ -123,9 +129,22 @@ class Envelope:
     participants: tuple[str, ...] = ()
     sensitivity: str = "internal"
     scope_reason: str = ""
+    # For a private item: what the owner said may be used from it.
+    use: str = ""
+    # Set when the owner declared it gold: when, and on which machine.
+    gold: str = ""
+    # The owner's word that this item takes the place of another (the id of
+    # that note), or that another took its place. Both stay; the one that was
+    # replaced is labelled so and comes last in a search.
+    replaces: str = ""
+    replaced_by: str = ""
 
     def to_json(self) -> dict[str, object]:
         return {
+            **({"use": self.use} if self.use else {}),
+            **({"gold": self.gold} if self.gold else {}),
+            **({"replaces": self.replaces} if self.replaces else {}),
+            **({"replaced_by": self.replaced_by} if self.replaced_by else {}),
             "schema": ENVELOPE_SCHEMA,
             "channel": self.channel,
             "external_id": self.external_id,
@@ -167,6 +186,11 @@ class Item:
     @property
     def payload(self) -> Path:
         return self.directory / self.latest.filename
+
+
+def gold_stamp(ws: Workspace) -> str:
+    """What is written on an item the owner declares gold: when, and where."""
+    return f"{_now()} on {ws.machine}"
 
 
 def _now() -> str:
@@ -245,7 +269,10 @@ def _json_bytes(value: object) -> bytes:
 
 
 def _require_writer(ws: Workspace, what: str) -> None:
-    if not ws.is_writer:
+    if not workspace.writes(ws):
+        clash = workspace.role_conflict(ws.root)
+        if clash:
+            raise CaptureError(str(clash["text"]))
         raise CaptureError(
             f"{what} runs on the writer ({ws.writer}); this machine is {ws.machine}"
         )
@@ -267,9 +294,9 @@ def _envelope(
     if not external_id:
         raise CaptureError("an item needs an external_id (its id in the source)")
     sensitivity = str(fields.get("sensitivity") or "internal")
-    if sensitivity not in SENSITIVITIES:
+    if sensitivity not in LABELS:
         raise CaptureError(
-            f"bad sensitivity {sensitivity!r}: one of {', '.join(SENSITIVITIES)}"
+            f"bad sensitivity {sensitivity!r}: one of {', '.join(LABELS)}"
         )
     if not payload:
         raise CaptureError(f"{channel}:{external_id}: empty payload")
@@ -291,6 +318,11 @@ def _envelope(
         participants=_strings(fields.get("participants")),
         sensitivity=sensitivity,
         scope_reason=_text(fields.get("scope_reason")),
+        # (Only a private item has one: a public one may be used as it is.)
+        use=_text(fields.get("use")) if sensitivity != SENSITIVITIES[0] else "",
+        gold=_text(fields.get("gold")),
+        replaces=_text(fields.get("replaces")),
+        replaced_by=_text(fields.get("replaced_by")),
     )
 
 
@@ -317,13 +349,25 @@ def _read_envelope(path: Path) -> Envelope:
         participants=_strings(data.get("participants")),
         sensitivity=str(data.get("sensitivity", "internal")),
         scope_reason=str(data.get("scope_reason", "")),
+        use=str(data.get("use", "")),
+        gold=str(data.get("gold", "")),
+        replaces=str(data.get("replaces", "")),
+        replaced_by=str(data.get("replaced_by", "")),
     )
 
 
 # What seeing the same bytes again can still say something new about.
 # (Its label and where it is cited from. Not the wording a capturer chose for
 # a title or a reason: that would file a new observation on every pull.)
-_DESCRIBED = ("revision", "link", "sensitivity")
+_DESCRIBED = (
+    "revision",
+    "link",
+    "sensitivity",
+    "use",
+    "gold",
+    "replaces",
+    "replaced_by",
+)
 
 
 def _revisions(directory: Path) -> list[Envelope]:
@@ -348,11 +392,22 @@ def _revisions(directory: Path) -> list[Envelope]:
 # The drop folder's channel, and how it describes what it takes (see
 # :mod:`brainkit.drop`).
 DROP_CHANNEL = "drop"
+STATEMENTS_CHANNEL = "statements"
+OWNER_SAID_PUBLIC = "the owner said it is public"
 DROPPED = "dropped into the workspace"
+WATCHED = "in a folder the brain watches"
 
 
-def _store(ws: Workspace, payload: bytes, envelope: Envelope) -> tuple[Envelope, bool]:
+def _store(
+    ws: Workspace, payload: bytes, envelope: Envelope, *, relabel: bool = False
+) -> tuple[Envelope, bool]:
     """Put one observation of an item into ``raw/`` (writer).
+
+    Seeing an item again never makes it less private than it is here: only the
+    owner's own relabel (``relabel``) does. A capture that arrives with a
+    weaker label (from a machine that has not heard, from a source whose
+    setting changed, from an old writer sending what it held) keeps the label
+    the item has.
 
     The same bytes, described the same way, while they are still what the item
     says: a no-op. But bytes seen again after the item moved on (a file
@@ -361,12 +416,59 @@ def _store(ws: Workspace, payload: bytes, envelope: Envelope) -> tuple[Envelope,
     envelope is written, and it becomes the item's latest.
     """
     directory = ws.raw / envelope.channel / item_key(envelope.external_id)
-    if envelope.channel == DROP_CHANNEL and envelope.scope_reason == DROPPED:
-        # A dropped file keeps the label its item has HERE: the machine it was
-        # dropped on may not have heard yet that the owner relabelled it.
-        held = _revisions(directory)
-        if held and held[-1].sensitivity != envelope.sensitivity:
+    if not directory.exists() and record_slug(
+        envelope.channel, envelope.external_id
+    ) in hidden(ws.bundle):
+        # Forgotten, and its original deleted: a copy that turns up later (a
+        # mirror's old inbox, a machine that was away) does not bring the
+        # bytes back. (Its id stays forgotten after a purge, so a record of it
+        # would be hidden from every reader anyway.)
+        return envelope, False
+    # (The owner's own relabel says all three itself: label, use note, gold.)
+    held = _revisions(directory) if not relabel else []
+    same = bool(held) and held[-1].sha256 == envelope.sha256
+    if held and held[-1].sensitivity != envelope.sensitivity:
+        # The same dropped or watched file keeps the label its item has HERE,
+        # either way: the machine it is on may not have heard yet that the
+        # owner relabelled it. Once its text changes it is judged again, and
+        # can only become more private by that.
+        dropped = (
+            envelope.channel == DROP_CHANNEL and envelope.scope_reason == DROPPED
+        ) or envelope.scope_reason == WATCHED
+        if (dropped and same) or sensitivity_rank(
+            held[-1].sensitivity
+        ) > sensitivity_rank(envelope.sensitivity):
             envelope = dataclasses.replace(envelope, sensitivity=held[-1].sensitivity)
+    if held:
+        # An item has the use note it was given when it was first kept, or
+        # the one the owner gave it since, which may be none: whatever sees
+        # it again (a rescan, a pull from a source with a note of its own, a
+        # job that files it once more) changes nothing. `label --use` does.
+        # A public item has none.
+        kept = held[-1].use if envelope.sensitivity != SENSITIVITIES[0] else ""
+        envelope = dataclasses.replace(envelope, use=kept)
+    if held and not relabel:
+        # Gold is a word about these bytes. The same bytes seen again stay
+        # gold, with the day it was declared; other bytes under the same id
+        # are not gold until the owner says so of them.
+        # (The same bytes declared gold now, for the first time: that is the
+        # owner's word too. An agent's sidecar never carries one.)
+        envelope = dataclasses.replace(
+            envelope,
+            gold=(held[-1].gold or envelope.gold) if same else envelope.gold,
+            # (What replaced what is about the item, whatever its bytes are
+            # now; only the owner's own command changes it.)
+            replaces=held[-1].replaces,
+            replaced_by=held[-1].replaced_by,
+        )
+    stored = next(
+        (e.filename for e in _revisions(directory) if e.sha256 == envelope.sha256), ""
+    )
+    if stored and stored != envelope.filename:
+        # The same bytes as an earlier observation, under another file name:
+        # the payload that is kept is the one to name, or this observation
+        # (its label, too) would point at nothing.
+        envelope = dataclasses.replace(envelope, filename=stored)
     meta = directory / f"{envelope.sha256[:12]}{META_SUFFIX}"
     if not meta.is_file():
         _write_new(directory / envelope.filename, payload)
@@ -395,6 +497,11 @@ def _queue(ws: Workspace, payload: bytes, envelope: Envelope) -> tuple[Envelope,
     # bytes, or the same bytes at another time, is another batch.
     described = [envelope.channel, envelope.external_id]
     described += [str(getattr(envelope, name)) for name in _DESCRIBED]
+    # (And what this machine last saw of the item: the same word said again
+    # after the item changed on the writer is a new delivery, not one the
+    # writer has a receipt for.)
+    held = _revisions(ws.raw / envelope.channel / item_key(envelope.external_id))
+    described += [held[-1].captured_at] if held else []
     identity = hashlib.sha1("\0".join(described).encode()).hexdigest()[:8]
     name = f"cap-{envelope.sha256[:12]}-{identity}"
     if (ws.inbox / name).is_dir():
@@ -423,11 +530,18 @@ def capture(
     participants: Sequence[str] = (),
     sensitivity: str = "internal",
     scope_reason: str = "",
+    relabel: bool = False,
+    use: str = "",
+    gold: str = "",
+    replaces: str = "",
+    replaced_by: str = "",
 ) -> tuple[Envelope, bool]:
     """Keep one payload verbatim; returns its envelope and whether it is new.
 
     On the writer it goes straight into ``raw/``. On a mirror it is published
-    to this machine's inbox, and the writer admits it on its next pass.
+    to this machine's inbox, and the writer admits it on its next pass; so it
+    is while the writer role is changing hands. ``relabel`` is for the owner's
+    own relabel, made on the writer: it alone may make an item less private.
     """
     envelope = _envelope(
         ws,
@@ -443,12 +557,19 @@ def capture(
             "participants": list(participants),
             "sensitivity": sensitivity,
             "scope_reason": scope_reason,
+            "use": use,
+            "gold": gold,
+            "replaces": replaces,
+            "replaced_by": replaced_by,
         },
     )
-    if ws.is_writer:
-        with outside_job(ws.bundle) as free:
-            if free:
-                return _store(ws, payload, envelope)
+    # (The role is held while the original is written: it cannot move to
+    # another machine between the question and the write.)
+    with workspace.writing(ws) as writer:
+        if writer:
+            with outside_job(ws.bundle) as free:
+                if free:
+                    return _store(ws, payload, envelope, relabel=relabel)
     # (On the writer while an agent job runs: it is admitted when the job ends.)
     return _queue(ws, payload, envelope)
 
@@ -526,7 +647,11 @@ class BatchReport:
 
 
 def capture_batch(
-    ws: Workspace, directory: Path, *, forced: Mapping[str, str] | None = None
+    ws: Workspace,
+    directory: Path,
+    *,
+    forced: Mapping[str, str] | None = None,
+    trusted: bool = False,
 ) -> BatchReport:
     """Admit every payload in ``directory`` into ``raw/`` (writer).
 
@@ -534,9 +659,31 @@ def capture_batch(
     ``channel`` and ``external_id``. A payload without a usable envelope is
     set aside in this machine's quarantine with the reason: it is never
     guessed into the brain. ``forced`` fields win over what the sidecar says.
+    A sidecar an agent wrote says nothing about what may be used from an item
+    (that is the owner's word): only a batch brainkit itself made
+    (``trusted``) carries a use note.
     """
-    _require_writer(ws, "admitting captures")
     report = BatchReport()
+    # (The role is held for the whole batch: it cannot move to another machine
+    # between the question and the last original.)
+    with workspace.writing(ws) as writer:
+        if not writer:
+            _require_writer(ws, "admitting captures")
+            raise CaptureError(
+                f"the writer role of {ws.name} is changing hands on this "
+                "machine; try again in a moment"
+            )
+        _capture_batch(ws, directory, forced, report, trusted)
+    return report
+
+
+def _capture_batch(
+    ws: Workspace,
+    directory: Path,
+    forced: Mapping[str, str] | None,
+    report: BatchReport,
+    trusted: bool,
+) -> None:
     for payload in sorted(p for p in directory.iterdir() if p.is_file()):
         if (
             payload.name.endswith(ENVELOPE_SUFFIX)
@@ -550,8 +697,59 @@ def capture_batch(
             if not isinstance(meta, dict):
                 raise ValueError("envelope is not a JSON object")
             data = payload.read_bytes()
+            if not trusted:
+                # (What may be used from an item, and that it is gold, is the
+                # owner's word: never an agent's sidecar's.)
+                meta.pop("use", None)
+                meta.pop("gold", None)
+                meta.pop("replaces", None)
+                meta.pop("replaced_by", None)
             fields = {**meta, "filename": payload.name, **(forced or {})}
-            envelope, created = _store(ws, data, _envelope(ws, data, fields))
+            envelope = _envelope(ws, data, fields)
+            now = ws.table("sources").get(envelope.channel)
+            if not trusted and isinstance(now, Mapping) and envelope.use:
+                # (What may be used from a source is what its table says NOW:
+                # a mirror may have pulled before it heard a note was taken away.)
+                held_use = privacy.source_rule(now)[1]
+                envelope = dataclasses.replace(envelope, use=held_use)
+            if envelope.sensitivity == SENSITIVITIES[0]:
+                # Whatever its source's rule says: an item that names a
+                # private term is private (also one a mirror queued before it
+                # heard of the term), and one an agent brought that marks
+                # itself private is too.
+                text = privacy.readable(data.decode("utf-8", errors="replace"))
+                term = privacy.named_term(ws, envelope.title, text)
+                words = "" if term or trusted else privacy.marker(text)
+                # (And what its source's table says NOW: a mirror may have
+                # pulled it before it heard the owner made the source private.)
+                table = ws.table("sources").get(envelope.channel)
+                rule = privacy.source_rule(
+                    table if isinstance(table, Mapping) else None
+                )
+                closed = rule[0] not in ("", SENSITIVITIES[0]) and not trusted
+                # (A brain that is private as a whole here, whatever the
+                # machine that queued it believed: unless the owner said
+                # "public" of this very item.)
+                whole = (
+                    privacy.brain_default(ws)
+                    if envelope.scope_reason != OWNER_SAID_PUBLIC
+                    and not envelope.scope_reason.startswith("relabelled ")
+                    else ""
+                )
+                if term or words or whole or closed:
+                    envelope = dataclasses.replace(
+                        envelope,
+                        sensitivity=privacy.brain_default(ws) or privacy.PRIVATE,
+                        use=envelope.use or (rule[1] if closed else ""),
+                        scope_reason=f'it names "{term}"'
+                        if term
+                        else f'it says "{words}"'
+                        if words
+                        else "its source is private"
+                        if closed
+                        else "this brain is private as a whole",
+                    )
+            envelope, created = _store(ws, data, envelope)
         except (OSError, ValueError) as e:
             report.quarantined.append(_quarantine(ws, payload, sidecar, str(e)))
             continue
@@ -559,7 +757,6 @@ def capture_batch(
             report.captured.append(envelope)
         else:
             report.unchanged += 1
-    return report
 
 
 def _quarantine(ws: Workspace, payload: Path, sidecar: Path, reason: str) -> str:
@@ -609,23 +806,49 @@ def _receipt(ws: Workspace, machine: str, batch: str) -> None:
 
 def admit(ws: Workspace) -> AdmitReport:
     """Move every complete inbox batch, from every machine, into ``raw/``."""
-    _require_writer(ws, "admitting inboxes")
     report = AdmitReport()
     root = ws.root / INBOX_DIRNAME
-    if not root.is_dir():
-        return report
-    with outside_job(ws.bundle) as free:
-        # (While an agent job runs, everything waits for it; and no job
-        # starts while batches are being moved into raw/.)
-        if free:
-            _admit_all(ws, root, report)
+    with workspace.writing(ws) as writer:
+        if not writer:
+            _require_writer(ws, "admitting inboxes")
+            # (It is the writer, and the role is changing hands this moment.)
+            raise CaptureError(
+                f"the writer role of {ws.name} is changing hands on this "
+                "machine; try again in a moment"
+            )
+        if not root.is_dir():
+            return report
+        with outside_job(ws.bundle) as free:
+            # (While an agent job runs, everything waits for it; and no job
+            # starts while batches are being moved into raw/.)
+            if free:
+                _admit_all(ws, root, report)
     return report
+
+
+def _sent_at(batch: Path) -> tuple[str, str, str]:
+    """Where a batch stands in a machine's inbox: by kind as before (a capture
+    before a request to delete), and one capture after another in the order
+    they were made."""
+    kind = batch.name.split("-")[0]
+    made: object = ""
+    if kind == "cap":
+        try:
+            manifest = json.loads((batch / BATCH_MANIFEST).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = None
+        made = manifest.get("created_at") if isinstance(manifest, dict) else ""
+    return kind, str(made or ""), batch.name
 
 
 def _admit_all(ws: Workspace, root: Path, report: AdmitReport) -> None:
     for machine_dir in sorted(p for p in root.iterdir() if p.is_dir()):
         done = set(_receipts(ws, machine_dir.name))
-        for batch in sorted(p for p in machine_dir.iterdir() if p.is_dir()):
+        # (In the order the machine made them: a later capture of an item is
+        # judged knowing the earlier one, its label too.)
+        for batch in sorted(
+            (p for p in machine_dir.iterdir() if p.is_dir()), key=_sent_at
+        ):
             if batch.name.startswith("."):
                 continue
             if batch.name.startswith(FORWARDED_PREFIX):
@@ -645,7 +868,9 @@ def _admit_all(ws: Workspace, root: Path, report: AdmitReport) -> None:
                 report.waiting.append(label)
                 continue
             if (batch / "result.json").is_file():
-                name = batch.name.removeprefix(PACK_PREFIX)
+                sent = manifest.get("forced")
+                sent = sent if isinstance(sent, dict) else {}
+                name = str(sent.get("pack") or batch.name.removeprefix(PACK_PREFIX))
                 held = ws.raw / RESEARCH_CHANNEL / name / "result.json"
                 digest = _pack_digest(batch)
                 if held.is_file() and _file_digest(held) != digest:
@@ -653,7 +878,7 @@ def _admit_all(ws: Workspace, root: Path, report: AdmitReport) -> None:
                     # machines can both have a "pricing"): kept beside it,
                     # never dropped in its favour.
                     name = f"{name}-{digest[:8]}"
-                store_pack(ws, batch, name=name)
+                store_pack(ws, batch, name=name, private=bool(sent.get("private")))
                 report.packs.append(name)
             elif batch.name.startswith(TOMBSTONE_PREFIX):
                 # Only a batch brainkit named so: a payload that happens to
@@ -673,6 +898,8 @@ def _admit_all(ws: Workspace, root: Path, report: AdmitReport) -> None:
                     forced={str(k): str(v) for k, v in forced.items()}
                     if isinstance(forced, dict)
                     else None,
+                    # (A capture a machine queued itself, or sends again.)
+                    trusted=batch.name.startswith(("cap-", "again-")),
                 )
                 report.captured += outcome.captured
                 report.unchanged += outcome.unchanged
@@ -717,12 +944,13 @@ def request_tombstone(
     that follows a source is the one that sees an item disappear, and it is not
     always the writer. Returns whether anything changed (or was queued).
     """
-    if ws.is_writer:
-        with outside_job(ws.bundle) as free:
-            if free and undo:
-                return untombstone(ws, channel, external_id)
-            if free:
-                return tombstone(ws, channel, external_id, reason)
+    with workspace.writing(ws) as writer:
+        if writer:
+            with outside_job(ws.bundle) as free:
+                if free and undo:
+                    return untombstone(ws, channel, external_id)
+                if free:
+                    return tombstone(ws, channel, external_id, reason)
     request = {
         "channel": channel,
         "external_id": external_id,
@@ -1022,6 +1250,14 @@ def _existing_records(bundle: Path) -> dict[str, tuple[str, str, str]]:
         return out
     for path in directory.glob("*.md"):
         meta = _typed_meta(path.read_text(encoding="utf-8"))
+        if (
+            meta.get("published")
+            and meta.get("published") == meta.get("captured")
+            and meta.get("channel") != sessions.RECORD_CHANNEL
+        ):
+            # (Dated by an older version with the day it was kept: filed
+            # again, without that date. A session's date is its own.)
+            continue
         out[path.stem] = (
             str(meta.get("content_digest") or ""),
             str(meta.get("status") or ""),
@@ -1040,9 +1276,6 @@ def _record_markdown(item: Item, body: str, ws: Workspace) -> str:
         "channel": env.channel,
         "external_id": env.external_id,
         "content_digest": f"sha256:{env.sha256}",
-        # The date of the content is when it happened; when it was captured
-        # is a fact about the archive.
-        "published": env.occurred or env.captured_at,
         "captured": env.captured_at,
         "source_type": env.channel,
         "sensitivity": env.sensitivity,
@@ -1050,6 +1283,10 @@ def _record_markdown(item: Item, body: str, ws: Workspace) -> str:
         "revisions": len(item.revisions),
     }
     for name, value in (
+        # The date of the content is when it happened; when it was captured
+        # is a fact about the archive (`captured`). An item nobody dated has
+        # no content date: it is not given the day it was captured.
+        ("published", env.occurred),
         ("revision", env.revision),
         ("occurred", env.occurred),
         ("link", env.link),
@@ -1058,11 +1295,33 @@ def _record_markdown(item: Item, body: str, ws: Workspace) -> str:
             meta[name] = value
     if env.participants:
         meta["participants"] = list(env.participants)
+    if env.use:
+        meta["use"] = env.use
+    if env.gold:
+        meta["gold"] = env.gold
+    if env.replaces:
+        meta["supersedes"] = [env.replaces]
+    if env.replaced_by:
+        meta["superseded_by"] = env.replaced_by
     if item.tombstone is not None:
         # Gone upstream: kept as history, hidden from answers like a draft.
         meta["status"] = "tombstoned"
         meta["tombstoned"] = dict(item.tombstone)
     return f"{_frontmatter(meta)}\n\n{body.strip()}\n"
+
+
+def _text_of(payload: Path) -> tuple[str, str]:
+    """What a payload says as a note, or "" and why it cannot be read."""
+    if not payload.is_file():
+        return "", "its file is not there"
+    convert, why = converter_for(payload)
+    if convert is None:
+        return "", why
+    try:
+        body = convert(payload)
+    except (OSError, CaptureError, subprocess.SubprocessError) as e:
+        return "", str(e)
+    return (body, "") if body.strip() else ("", "no text could be extracted")
 
 
 def normalize(ws: Workspace) -> NormalizeReport:
@@ -1076,33 +1335,63 @@ def normalize(ws: Workspace) -> NormalizeReport:
     known = _existing_records(ws.bundle)
     staging = _scratch(ws.local / "staging", RECORDS_NAMESPACE)
     staged = 0
+    channel_of: dict[str, str] = {}
     for item in items(ws):
         label = f"{item.channel}:{item.latest.external_id}"
         slug = record_slug(item.channel, item.latest.external_id)
+        channel_of[slug] = item.channel
         status = "tombstoned" if item.tombstone is not None else ""
         latest = item.latest
         if known.get(slug) == (f"sha256:{latest.sha256}", status, latest.captured_at):
             report.unchanged += 1
             continue
-        convert, why = converter_for(item.payload)
-        if convert is None:
+        body, why = _text_of(item.payload)
+        stale = not body
+        if stale:
             report.pending.append(f"{label}: {why}")
-            continue
-        try:
-            body = convert(item.payload)
-        except (OSError, CaptureError, subprocess.SubprocessError) as e:
-            report.pending.append(f"{label}: {e}")
-            continue
-        if not body.strip():
-            report.pending.append(f"{label}: no text could be extracted")
-            continue
+            # The record on file is of an earlier revision. It stays, as the
+            # last text that could be read, under what is said of the item
+            # NOW: its label, and whether it is gold.
+            for old in reversed(item.revisions[:-1]) if slug in known else ():
+                body = _text_of(item.directory / old.filename)[0]
+                if body:
+                    shown = dataclasses.replace(
+                        latest, sha256=old.sha256, filename=old.filename
+                    )
+                    item = dataclasses.replace(item, revisions=(*item.revisions, shown))
+                    break
+            if not body:
+                continue
+        term = (
+            privacy.named_term(ws, latest.title, privacy.readable(body))
+            if not stale
+            and latest.sensitivity == SENSITIVITIES[0]
+            and latest.scope_reason != OWNER_SAID_PUBLIC
+            and not latest.scope_reason.startswith("relabelled ")
+            else ""
+        )
+        if term:
+            # What it says could not be read when it was captured (no
+            # converter then, or an encoded file): it names a private term.
+            again = dataclasses.replace(
+                latest,
+                sensitivity=privacy.brain_default(ws) or privacy.PRIVATE,
+                scope_reason=f'it names "{term}"',
+                captured_at=_now(),
+            )
+            again = _store(ws, item.payload.read_bytes(), again)[0]
+            item = dataclasses.replace(item, revisions=(*item.revisions, again))
         target = staging / item.channel / f"{item.key}.md"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(_record_markdown(item, body, ws), encoding="utf-8")
         staged += 1
     staged += _stage_sessions(ws, known, staging)
     if staged:
-        outcome = ingest_notes(staging, ws.bundle, namespace=RECORDS_NAMESPACE)
+        # (A record is filed from its original, which carries the owner's
+        # word about it: here, and only here, a use note is taken as said.)
+        outcome = ingest_notes(
+            staging, ws.bundle, namespace=RECORDS_NAMESPACE, owner_fields=True
+        )
         report.refused += outcome.refused + outcome.skipped
         report.written = [path.stem for path in outcome.written]
         report.raised = outcome.raised
@@ -1112,7 +1401,100 @@ def normalize(ws: Workspace) -> NormalizeReport:
     report.pending += problems
     settle_forgotten(ws)
     _note_unread(ws)
+    _note_arrivals(
+        ws,
+        Counter(
+            channel_of.get(slug, sessions.RECORD_CHANNEL)
+            for slug in report.written
+            if slug not in known
+        ),
+    )
     return report
+
+
+def replace_item(ws: Workspace, new: str, old: str) -> bool:
+    """Write down that the captured item whose note is ``new`` takes the place
+    of the one whose note is ``old`` (writer). Both originals stay as they
+    are. The older one is labelled replaced, comes last in a search, is left
+    out of ``context``, and is no longer gold. False when either is not a
+    captured item here, or they are the same."""
+    _require_writer(ws, "replacing an item")
+    found = {record_slug(i.channel, i.latest.external_id): i for i in items(ws)}
+    if new == old or new not in found or old not in found:
+        return False
+    for slug, changes in (
+        (new, {"replaces": old, "replaced_by": ""}),
+        (old, {"replaced_by": new, "replaces": "", "gold": ""}),
+    ):
+        item = found[slug]
+        env = item.latest
+        fields: dict[str, str] = {
+            "gold": env.gold,
+            "replaces": env.replaces,
+            "replaced_by": env.replaced_by,
+            **changes,
+        }
+        capture(
+            ws,
+            item.payload.read_bytes(),
+            channel=env.channel,
+            external_id=env.external_id,
+            filename=env.filename,
+            revision=env.revision,
+            occurred=env.occurred,
+            title=env.title,
+            link=env.link,
+            participants=env.participants,
+            sensitivity=env.sensitivity,
+            scope_reason=f"replaced by {new}" if slug == old else f"replaces {old}",
+            relabel=True,
+            use=env.use,
+            **fields,
+        )
+    return True
+
+
+ARRIVALS_FILENAME = "arrivals.jsonl"
+_ARRIVALS_KEPT = 400
+
+
+def _note_arrivals(ws: Workspace, channels: Mapping[str, int], packs: int = 0) -> None:
+    """Write down what a filing pass brought: how many new notes, by the way
+    they came. Counts only. It travels with ``state/``, so a session on any
+    machine can say what is new without reading the brain."""
+    if not channels and not packs:
+        return
+    path = ws.state / ARRIVALS_FILENAME
+    line = json.dumps(
+        {"at": _now(), "channels": dict(sorted(channels.items())), "research": packs}
+    )
+    try:
+        held = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(path, "\n".join([*held, line][-_ARRIVALS_KEPT:]) + "\n")
+    except OSError:
+        return  # an account of what arrived; the notes themselves are filed
+
+
+def arrivals(ws: Workspace, since: str = "") -> dict[str, int]:
+    """New notes by the way they came (``research`` for research runs), over
+    every machine's account, after the moment ``since`` (all of it for "")."""
+    found: Counter[str] = Counter()
+    for path in sorted(ws.root.glob(f"{STATE_DIRNAME}/*/{ARRIVALS_FILENAME}")):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+                if str(row["at"]) <= since:
+                    continue
+                found.update({str(k): int(v) for k, v in row["channels"].items()})
+                found["research"] += int(row["research"])
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+    return {name: count for name, count in found.items() if count}
 
 
 UNREAD_FILENAME = "unread.json"
@@ -1242,8 +1624,28 @@ def mark_pack(ws: Workspace, pack: Path) -> None:
     os.replace(tmp, path)
 
 
-def _ingest_packs(ws: Workspace) -> tuple[list[str], list[str]]:
-    """Run the research ingest on every stored pack whose result changed.
+def old_landscape_pages(ws: Workspace) -> int:
+    """How many category and entity pages an earlier version left in the brain."""
+    notes = ws.bundle / NOTES_DIRNAME
+    return sum(
+        1
+        for level in ("categories", "entities")
+        for path in (notes / level).glob("*.md")
+        if path.name != "index.md"
+    )
+
+
+def refile_packs(ws: Workspace) -> list[str]:
+    """Ingest every stored research pack again (writer): how a brain made by
+    an earlier version gets its run notes as this one writes them (a pack that
+    was never stored keeps the notes it has). Nothing counts as new."""
+    _require_writer(ws, "filing research packs again")
+    return _ingest_packs(ws, again=True)[0]
+
+
+def _ingest_packs(ws: Workspace, *, again: bool = False) -> tuple[list[str], list[str]]:
+    """Run the research ingest on every stored pack whose result changed
+    (``again``: on every one).
 
     Returns the packs ingested and, as sentences, the ones that could not be
     (an incomplete or damaged pack is refused by the pack contract; it stays
@@ -1252,27 +1654,38 @@ def _ingest_packs(ws: Workspace) -> tuple[list[str], list[str]]:
     root = ws.raw / RESEARCH_CHANNEL
     done: list[str] = []
     problems: list[str] = []
+    notes = 0  # how many notes the runs ingested now hold
     if not root.is_dir():
         return done, problems
     seen = _seen_packs(ws)
     for pack in sorted(p for p in root.iterdir() if (p / "result.json").is_file()):
-        if seen.get(pack.name) == _pack_digest(pack):
+        if not again and seen.get(pack.name) == _pack_digest(pack):
             continue
         try:
-            ingest_research_project(pack.resolve(), ws.bundle)
+            report = ingest_research_project(pack.resolve(), ws.bundle)
         except (OSError, ValueError) as e:
             problems.append(f"research:{pack.name}: {e}")
             continue
         mark_pack(ws, pack)
         done.append(pack.name)
+        todo = [report]
+        while todo:  # (a large run holds runs of its own)
+            one = todo.pop()
+            notes += 1 + len(one.source_notes) + len(one.report_notes)
+            todo += one.sub_reports
+    _note_arrivals(ws, {}, 0 if again else notes)
     return done, problems
 
 
-def store_pack(ws: Workspace, pack: Path, *, name: str = "") -> Path:
+def store_pack(
+    ws: Workspace, pack: Path, *, name: str = "", private: bool = False
+) -> Path:
     """Copy a finished research pack into ``raw/research/`` (writer), once.
 
     A pack is immutable after its run, so an existing copy is left alone. The
-    copy appears by rename: nothing ever ingests half of one.
+    copy appears by rename: nothing ever ingests half of one. One that came
+    from a folder the owner marked private (``private``: a mirror found it
+    so) carries that with it, as a file the ingest looks for.
     """
     _require_writer(ws, "storing a research pack")
     target = ws.raw / RESEARCH_CHANNEL / (name or pack.name)
@@ -1287,6 +1700,8 @@ def store_pack(ws: Workspace, pack: Path, *, name: str = "") -> Path:
         ),
         dirs_exist_ok=True,
     )
+    if private or privacy.under_private_path(ws, pack):
+        (staging / PRIVATE_PACK).write_text("", encoding="utf-8")
     os.replace(staging, target)
     return target
 
@@ -1301,13 +1716,17 @@ def submit_pack(ws: Workspace, pack: Path) -> tuple[Path, bool]:
     pack = pack.resolve()
     if not (pack / "result.json").is_file():
         raise CaptureError(f"{pack} is not a research pack (no result.json)")
-    if ws.is_writer:
-        with outside_job(ws.bundle) as free:
-            if free:
-                target = store_pack(ws, pack)
-                _ingest_packs(ws)
-                return target, True
-    return (
-        publish_batch(ws, pack, f"{PACK_PREFIX}{pack.name}", ignore=_PACK_SKIP),
-        False,
-    )
+    with workspace.writing(ws) as writer:
+        if writer:
+            with outside_job(ws.bundle) as free:
+                if free:
+                    target = store_pack(ws, pack)
+                    _ingest_packs(ws)
+                    return target, True
+    # (Named by what is in it: another run in a folder of the same name is
+    # another batch, not one the writer has a receipt for.)
+    forced = {"pack": pack.name}
+    if privacy.under_private_path(ws, pack):
+        forced["private"] = "1"
+    name = f"{PACK_PREFIX}{pack.name}-{_pack_digest(pack)[:8]}"
+    return publish_batch(ws, pack, name, forced=forced, ignore=_PACK_SKIP), False

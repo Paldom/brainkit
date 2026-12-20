@@ -1,10 +1,9 @@
-"""Sessions: Claude Code transcripts captured into the workspace, resumable anywhere.
+"""Sessions: Claude Code transcripts captured into the workspace.
 
 Claude Code keeps each conversation as an append-only JSONL file,
 ``<claude>/projects/<slug>/<session-id>.jsonl``, with a sibling
 ``<session-id>/`` folder of large tool outputs. This module copies both into
-the workspace, where sync carries them to the other machines, and plans how to
-continue a conversation there:
+the workspace, where sync carries them to the other machines:
 
     sessions/<machine>/claude-code/
     ├── <id>.jsonl          # the transcript, byte for byte
@@ -20,24 +19,13 @@ workspace copy must be a byte-prefix of the source, and only the missing tail
 fires on every turn, safe to interrupt (a partial copy is still a prefix; the
 next capture finishes it) and safe to repeat. When the prefix does not hold,
 the source was rewritten, and the old copy is set aside as ``<id>.gen<N>.jsonl``
-instead of being overwritten: it may be the only record of what was said. The
-same comparison guards ``install``, which replaces a local transcript only
-with one that continues it.
+instead of being overwritten: it may be the only record of what was said.
 
 **Why the lock.** The Stop/SessionEnd hook and the periodic sweep can reach the
 same session at the same moment, and two appenders would write the tail twice.
 Every capture therefore runs under an exclusive ``flock`` per session id.
 
-**Why forking.** A session id names one file that one process appends to. Were
-two machines to resume the same id, each would extend its own copy and the two
-could never be put back together. Another machine's session is therefore
-always continued under a NEW id (``claude --resume <id> --fork-session
---session-id <new>``): the origin's transcript stays the origin's, and the fork
-is captured here as this machine's own session, with ``forked_from`` keeping
-the lineage. Only a session captured on this machine resumes in place.
-
-Nothing here calls a model or starts ``claude``: ``plan_resume`` returns the
-command, and the CLI decides whether to run it.
+Nothing here calls a model or starts ``claude``.
 """
 
 from __future__ import annotations
@@ -50,10 +38,9 @@ import os
 import re
 import shutil
 import subprocess
-import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from dataclasses import dataclass
+from pathlib import Path
 
 from brainkit import workspace
 from brainkit.workspace import ConfigError, Workspace
@@ -67,7 +54,6 @@ _CHUNK = 1 << 20
 # Ids become file names, and ``<id>.gen<N>.jsonl`` must stay unambiguous.
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _UNPARSABLE = (ValueError, RecursionError)
-_STALE = dt.timedelta(minutes=10)
 _PROMPT_CHARS = 200
 _TURN_CHARS = 1200
 _BRIEF_TURNS = 40
@@ -81,7 +67,7 @@ def _run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
 
 
 class SessionError(ValueError):
-    """A session cannot be captured or resumed as asked; nothing was overwritten."""
+    """A session cannot be captured or found as asked; nothing was overwritten."""
 
 
 @dataclass(frozen=True)
@@ -118,21 +104,6 @@ class SessionInfo:
     bytes: int
     forked_from: str
     path: Path  # the transcript beside the sidecar
-
-
-@dataclass(frozen=True)
-class ResumePlan:
-    """How to continue a session on this machine. Nothing has been done yet."""
-
-    session_id: str
-    new_id: str  # the fork's id; "" when the session is this machine's own
-    cwd: Path
-    argv: list[str]
-    source: Path  # the workspace copy
-    destination: Path | None = None  # where ``install`` puts it; None for own
-    warnings: list[str] = field(default_factory=list)
-    repo_mismatch: bool = False
-    conflict: str = ""  # why ``install`` will refuse
 
 
 def _now() -> str:
@@ -357,7 +328,32 @@ def _records(path: Path, start: int, end: int) -> Iterator[Mapping[str, object]]
             except _UNPARSABLE:
                 continue
             if isinstance(record, dict):
-                yield record
+                yield _from_codex(record)
+
+
+def _from_codex(record: Mapping[str, object]) -> Mapping[str, object]:
+    """A line of a Codex session as the line Claude Code would have written
+    for the same turn; any other line as it is. Codex writes what was said as
+    ``response_item`` messages with ``input_text`` and ``output_text`` blocks;
+    what its harness put in (the developer's instructions) was said by nobody."""
+    payload = record.get("payload")
+    if record.get("type") != "response_item" or not isinstance(payload, Mapping):
+        return record
+    role = payload.get("role")
+    if payload.get("type") != "message" or role not in ("user", "assistant"):
+        return {}
+    content = payload.get("content")
+    texts = [
+        {"type": "text", "text": _str(block, "text")}
+        for block in (content if isinstance(content, list) else [])
+        if isinstance(block, Mapping)
+        and block.get("type") in ("input_text", "output_text", "text")
+    ]
+    return {
+        "type": role,
+        "timestamp": _str(record, "timestamp"),
+        "message": {"role": role, "content": texts},
+    }
 
 
 def _text_of(record: Mapping[str, object]) -> str:
@@ -451,6 +447,7 @@ def capture(
     event: str = "",
     reason: str = "",
     run: Run = _run,
+    agent: str = AGENT,
 ) -> Captured | None:
     """Bring the workspace copy of one session up to date with ``transcript``.
 
@@ -493,7 +490,7 @@ def capture(
             {
                 "schema": SIDECAR_SCHEMA,
                 "session_id": session_id,
-                "agent": AGENT,
+                "agent": agent,
                 "machine": ws.machine,
                 "cwd": str(cwd),
                 "repo": target.repo,
@@ -506,7 +503,8 @@ def capture(
                 "forked_from": _str(prior, "forked_from"),
             },
         )
-        _remember(ws, cwd, transcript.parent.name)
+        if agent == AGENT:  # (where Claude Code keeps this folder's sessions)
+            _remember(ws, cwd, transcript.parent.name)
     return Captured(session_id, copy, appended, sealed)
 
 
@@ -541,8 +539,8 @@ def _uncaptured(ws: Workspace, transcript: Path) -> bool:
     copy = _store(ws) / transcript.name
     if copy.is_file() and copy.stat().st_size == size:
         return False
-    # A transcript ``install`` put there is another machine's session. It is
-    # not ours until it holds something that machine's copy does not.
+    # A copy of another machine's session (an older brainkit put one there to
+    # resume it) is not ours until it holds something that machine's does not.
     for other in ws.sessions.glob(f"*/{AGENT}/{transcript.name}"):
         theirs = other.parent.parent.name != ws.machine
         if theirs and _is_prefix(transcript, size, other, other.stat().st_size):
@@ -583,6 +581,60 @@ def sweep(ws: Workspace, *, run: Run = _run) -> list[Captured]:
                 continue  # one unreadable transcript must not stop the rest
             if done is not None:
                 captured.append(done)
+    return [*captured, *_sweep_codex(ws, run)]
+
+
+CODEX = "codex"
+
+
+def codex_sessions() -> Path:
+    """Where the Codex CLI keeps its sessions on this machine."""
+    override = os.environ.get("CODEX_HOME")
+    base = Path(override).expanduser() if override else Path.home() / ".codex"
+    return base / "sessions"
+
+
+def _sweep_codex(ws: Workspace, run: Run) -> list[Captured]:
+    """Capture the Codex sessions that were run in the workspace or one of its
+    repositories. Codex has no hook to call brainkit, so this pass is the only
+    way they arrive. A session says where it ran on its first line."""
+    root = codex_sessions()
+    if not root.is_dir():
+        return []
+    seen_path = ws.local / "codex-seen.json"
+    seen = _read_json(seen_path)  # file -> its size when it was last looked at
+    captured: list[Captured] = []
+    for transcript in sorted(root.rglob("rollout-*.jsonl")):
+        key, size = str(transcript), transcript.stat().st_size
+        if seen.get(key) == size:
+            continue
+        try:
+            with transcript.open(encoding="utf-8") as handle:
+                first = json.loads(handle.readline())
+            meta = first.get("payload") if first.get("type") == "session_meta" else None
+            session_id, cwd = _str(meta, "id"), _str(meta, "cwd")
+            if not (_ID.match(session_id) and cwd):
+                continue
+            target = _in_workspace(ws, Path(cwd))
+            if target is None:
+                continue  # (not ours now; a repository may be mapped later)
+            done = capture(
+                ws,
+                session_id,
+                transcript,
+                Path(cwd),
+                target=target,
+                event="sweep",
+                run=run,
+                agent=CODEX,
+            )
+        except (OSError, *_UNPARSABLE, AttributeError):
+            continue  # one unreadable session must not stop the rest
+        seen[key] = size  # (taken, or forgotten on purpose: not read again)
+        if done is not None:
+            captured.append(done)
+    with contextlib.suppress(OSError):
+        _write_json(seen_path, seen)
     return captured
 
 
@@ -683,7 +735,7 @@ def render(path: Path) -> str:
     return "\n\n".join(lines)
 
 
-# --- listing and resuming ---------------------------------------------------
+# --- listing ----------------------------------------------------------------
 
 
 def list_sessions(ws: Workspace) -> list[SessionInfo]:
@@ -733,187 +785,9 @@ def _pick(ws: Workspace, ref: str) -> SessionInfo:
         raise SessionError(f"unknown session {ref!r}")
     if len(ids) > 1:
         raise SessionError(f"ambiguous session {ref!r}: matches {', '.join(ids)}")
-    # The same id under two machines: this machine's own copy resumes in place.
+    # The same id under two machines: this machine's own copy is the one meant.
     own = [info for info in matches if info.machine == ws.machine]
     return (own or matches)[0]
-
-
-def _resume_cwd(ws: Workspace, info: SessionInfo) -> Path:
-    base = ws.root
-    if info.repo:
-        mapped = ws.repos().get(info.repo)
-        if mapped is None:
-            raise SessionError(
-                f"session {info.session_id} ran in the repo {info.repo!r}, which "
-                f'is not mapped on this machine: add `[repos.{info.repo}] path = "..."` '
-                f"to {ws.local / workspace.LOCAL_FILENAME}"
-            )
-        base = mapped
-    rel = PurePosixPath(info.rel)
-    if rel.is_absolute() or ".." in rel.parts:  # the sidecar came from elsewhere
-        raise SessionError(f"session {info.session_id}: unsafe path {info.rel!r}")
-    cwd = base / rel
-    if not cwd.is_dir():
-        raise SessionError(
-            f"session {info.session_id} ran in {cwd}, which does not exist here"
-        )
-    return cwd
-
-
-def _warnings(info: SessionInfo, cwd: Path, run: Run) -> tuple[list[str], bool]:
-    """What to know before continuing another machine's session, and whether
-    the local checkout is not where the session left the repo."""
-    out: list[str] = []
-    updated = _when(info.updated_at)
-    age = dt.datetime.now(dt.UTC) - updated if updated else dt.timedelta()
-    if age > _STALE:
-        out.append(
-            f"copy is {int(age.total_seconds() // 60)} minutes old — run "
-            "`brainkit sync` on the origin machine first"
-        )
-    if not info.ended:
-        out.append(
-            "the origin session did not record an end; it may still be open there"
-        )
-    then = _read_json(info.path.with_suffix(".json")).get("git")
-    if isinstance(then, Mapping) and then.get("dirty") is True:
-        # A transcript is not the working tree: what was not committed and
-        # pushed there does not exist here.
-        out.append(
-            "the origin had uncommitted changes; they are not on this machine "
-            "unless you moved them yourself"
-        )
-    branch, head = _str(then, "branch"), _str(then, "head")
-    if not (branch or head):
-        return out, False
-    here_branch, here_head, _ = _git_state(cwd, run)
-    if (here_branch, here_head) == (branch, head):
-        return out, False
-    here = f"{here_branch}@{here_head[:8]}" if here_head else "not a git checkout"
-    out.append(f"the session ran on {branch}@{head[:8]}; {cwd} is {here}")
-    return out, True
-
-
-def _relation(incoming: Path, local: Path) -> str:
-    """What installing ``incoming`` at ``local`` means: ``"copy"`` (nothing is
-    there, or only the beginning of it), ``"keep"`` (``local`` already holds
-    all of it) or ``"conflict"`` (each has something the other lacks)."""
-    if not local.exists():
-        return "copy"
-    new, old = incoming.stat().st_size, local.stat().st_size
-    if _is_prefix(incoming, new, local, old):
-        return "keep"
-    return "copy" if _is_prefix(local, old, incoming, new) else "conflict"
-
-
-def _conflict(session_id: str, local: Path) -> str:
-    return (
-        f"{local} already holds a different conversation under the id "
-        f"{session_id}; both copies are kept and nothing was overwritten"
-    )
-
-
-def plan_resume(ws: Workspace, ref: str = "", *, run: Run = _run) -> ResumePlan:
-    """How to continue the session ``ref`` names (default: the latest) here.
-
-    This machine's own session resumes in place. Another machine's is always
-    forked under a new id, after ``install`` has put its transcript where
-    Claude Code looks.
-    """
-    info = _pick(ws, ref)
-    cwd = _resume_cwd(ws, info)
-    resume = ["claude", "--resume", info.session_id]
-    if info.machine == ws.machine:
-        return ResumePlan(info.session_id, "", cwd, resume, info.path)
-    if not info.path.is_file():
-        raise SessionError(
-            f"the transcript of session {info.session_id} has not arrived from "
-            f"{info.machine}: run `brainkit sync` there, then here"
-        )
-    new_id = str(uuid.uuid4())
-    project = _projects(ws).get(str(cwd.resolve())) or project_slug(cwd)
-    destination = claude_projects() / project / info.path.name
-    warnings, mismatch = _warnings(info, cwd, run)
-    clash = _relation(info.path, destination) == "conflict"
-    return ResumePlan(
-        session_id=info.session_id,
-        new_id=new_id,
-        cwd=cwd,
-        argv=[*resume, "--fork-session", "--session-id", new_id],
-        source=info.path,
-        destination=destination,
-        warnings=warnings,
-        repo_mismatch=mismatch,
-        conflict=_conflict(info.session_id, destination) if clash else "",
-    )
-
-
-def _replace(source: Path, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    tmp = destination.with_name(f".{destination.name}.tmp-{os.getpid()}")
-    try:
-        shutil.copyfile(source, tmp)
-        os.replace(tmp, destination)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
-def _write_stub(ws: Workspace, plan: ResumePlan, project_dir: str) -> None:
-    """Record the fork before it has a transcript, so that its first capture
-    (which keeps ``forked_from``) knows where it came from."""
-    origin = _read_json(plan.source.with_suffix(".json"))
-    sidecar = _store(ws) / f"{plan.new_id}.json"
-    now = _now()
-    with _locked(ws, f"session-{plan.new_id}"):
-        if sidecar.exists():  # already captured: the real sidecar stays
-            return
-        _write_json(
-            sidecar,
-            {
-                "schema": SIDECAR_SCHEMA,
-                "session_id": plan.new_id,
-                "agent": AGENT,
-                "machine": ws.machine,
-                "cwd": str(plan.cwd),
-                "repo": _str(origin, "repo"),
-                "rel": _str(origin, "rel"),
-                "project_dir": project_dir,
-                "git": {"branch": "", "head": "", "dirty": False},
-                "claude_version": "",
-                "first_prompt": _str(origin, "first_prompt"),
-                "started_at": now,
-                "updated_at": now,
-                "bytes": 0,
-                "generation": 1,
-                "ended": False,
-                "forked_from": plan.session_id,
-            },
-        )
-
-
-def install(plan: ResumePlan) -> None:
-    """Put another machine's transcript where ``plan.argv`` will find it.
-
-    A local transcript is replaced only by one that continues it; when the two
-    have diverged, both are kept and this raises. A plan for this machine's
-    own session needs nothing installed.
-    """
-    if plan.destination is None:
-        return
-    root = workspace.find_root(plan.source.parent)
-    if root is None:
-        raise SessionError(f"{plan.source} is not inside a workspace")
-    ws = workspace.load(root)
-    # Checked again, not trusted from the plan: the local file may have grown.
-    relation = "conflict" if plan.conflict else _relation(plan.source, plan.destination)
-    if relation == "conflict":
-        raise SessionError(
-            plan.conflict or _conflict(plan.session_id, plan.destination)
-        )
-    if relation == "copy":
-        _replace(plan.source, plan.destination)
-    _mirror(plan.source.with_suffix(""), plan.destination.with_suffix(""))
-    _write_stub(ws, plan, plan.destination.parent.name)
 
 
 # --- handoff ----------------------------------------------------------------

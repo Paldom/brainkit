@@ -28,22 +28,17 @@
 brainkit is for developers and small teams who build a project with Claude Code,
 Codex or another coding agent. Meeting notes, research and past agent sessions
 go into one folder of markdown; your agent answers from it and cites the note.
-It is plain files in Git: no database, no service, no runtime dependencies.
 
 ## What you get
 
-- 🧾 **Every answer names its source.** A search hit prints the record or URL it
-  came from, and your agent cites the note.
-- 📥 **Nothing to operate.** Drop a file in a folder, or say "remember this": it
-  is filed, cited and private by itself.
-- 🔒 **Private stays private.** A sensitivity label on every note, a ceiling on
-  every read, a leak check before you publish.
-- 🔄 **Docs that keep up.** Docs, reports and skills are updated from the brain
-  as a plan you approve or a pull request.
-- 📦 **Yours, in plain files.** Markdown in a folder, in Git: no database, no
-  service, no runtime dependencies.
-- 🤖 **Works with the agents you use.** A Claude Code plugin, a pointer for
-  `AGENTS.md`, an MCP server for everything else.
+- 🧾 **Every answer names its source.** A hit prints its record or URL.
+- 📥 **Nothing to operate.** Drop a file in a folder, or say "remember this".
+- 🧭 **Nothing is out of reach.** Several phrasings, a map, a full sweep.
+- 🔒 **Private stays private.** Public or private, a ceiling, a leak check.
+- 🔄 **Docs that keep up.** Updated by a plan you approve or a pull request.
+- 🖥️ **One writer, many mirrors.** One machine writes, so nothing is merged.
+- 📦 **Yours, in plain files.** Markdown in Git: no database, no service.
+- 🤖 **Works with your agents.** A Claude Code plugin, a pointer, an MCP server.
 
 ## Quick start
 
@@ -89,46 +84,87 @@ every line is brainkit's real output, shortened.</sub>
 
 ## How it works
 
-1. **Capture.** Files you drop, agent sessions and research runs are kept as
-   they were. Everything new is private until you say otherwise.
-2. **Compile.** An agent writes wiki pages from the originals. A page enters
-   only with its sources, and its quotes, dates and numbers are checked against
-   them.
+1. **Capture.** Dropped files, agent sessions and research runs are kept as is.
+2. **File.** Each original becomes one note, by rule. No model writes pages.
 3. **Ask.** A search hit prints its source; your agent cites the note.
-4. **Publish.** Docs, reports and skills are updated from the brain as a plan
-   you approve or a pull request you merge.
+4. **Publish.** Docs, reports and skills follow the brain by plan or pull
+   request.
+
+| Layer  | What it holds                                                                                        | Who writes it                                     |
+| ------ | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| Bronze | `raw/`: every original, never edited                                                                 | Capture, the drop folder, sessions, research runs |
+| Silver | One note per original (records, sources) and research summaries: what `map`, search and `sweep` read | brainkit, from the originals                      |
+| Gold   | Optional: only what you declared to be true, in your words. Most brains have none                    | Your command only (`capture --gold`, `gold <id>`) |
 
 ## What you say
 
-| You say                           | What happens                                                                                            |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| "Set up a brain for this project" | A workspace in `~/brains/<project>`, this repository linked to it, a `drop/` folder                     |
-| _(you put files in `drop/`)_      | Within minutes each is a cited, private record: notes, transcripts, PDFs, export folders, research runs |
-| "Remember this" / "this page"     | Pasted text, a file, or a page the agent fetches is kept verbatim with its source                       |
-| A question about the project      | The agent answers from the brain and cites the note                                                     |
-| "Research X"                      | A researchkit run if it is installed; otherwise the agent searches the web and files every page it used |
-| "Apply them"                      | Drafted wiki pages wait for your word; the agent tells you how many are waiting                         |
-| "Forget X" / "make X public"      | Hidden from every reader at once (deleted only when you confirm); or relabelled                         |
+| You say                                | What happens                                                                                            |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| "Set up a brain for this project"      | A workspace in `~/brains/<project>`, this repository linked to it, a `drop/` folder                     |
+| _(you put files in `drop/`)_           | Within minutes each is a cited record: notes, transcripts, PDFs, export folders, research runs          |
+| "Remember this" / "this page"          | Pasted text, a file, or a page the agent fetches is kept verbatim with its source                       |
+| A question about the project           | The agent answers from the brain and cites the note                                                     |
+| "Read everything we have on X"         | The agent sweeps every note in that scope in batches and reports how much it read                       |
+| "Research X"                           | A researchkit run if it is installed; otherwise the agent searches the web and files every page it used |
+| "Apply it"                             | A drafted target update waits for your word; the agent tells you how many are waiting                   |
+| "That is private" / "make that public" | The note is relabelled; a private note can carry what may be used from it                               |
+| "Make that gold"                       | The note is declared gold: shown at every session start and first among matching hits                   |
+| "Forget X"                             | Hidden from every reader at once (deleted only when you confirm)                                        |
 
 ## Features
 
-| Feature                 | What you get                                                                 | Read more                                                                   |
-| ----------------------- | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| **Drop folder**         | Copy a file in; it becomes a cited record by itself                          | [Workspace](docs/workspace.md#start-one)                                    |
-| **Cited search**        | Every hit carries its level, its score and its source                        | [Look inside a brain](docs/concepts.md#the-bundle-is-a-pyramid)             |
-| **Gated writes**        | No note without provenance; rewrites cannot quietly shrink a page            | [Why brainkit](#why-brainkit)                                               |
-| **Privacy ceiling**     | `--max-sensitivity public` keeps private notes out of public work            | [Privacy](docs/workspace.md#forgetting-and-saying-how-private-something-is) |
-| **Forget and label**    | "Forget X" hides at once; "make X public" relabels                           | [Workspace](docs/workspace.md#start-one)                                    |
-| **Targets**             | Docs, reports and skills kept current by plan or pull request                | [Targets](docs/workspace.md#targets-what-the-brain-is-for)                  |
-| **Linked projects**     | Read another repository or folder as context, without copying it             | [Links](docs/workspace.md#linked-context-other-projects-and-folders)        |
-| **Scheduled research**  | Standing questions re-run; a daily round keeps the brain current             | [Schedule](docs/workspace.md#research-on-a-schedule)                        |
-| **Sync without merges** | One machine writes, the others read and queue                                | [Sync and conflicts](docs/workspace.md#two-machines)                        |
-| **Any agent**           | A skill and plugin for Claude Code, a pointer for `AGENTS.md`, an MCP server | [Agents](#use-it-from-your-agent)                                           |
-| **Retrieval ladder**    | Plain files, BM25, opt-in embeddings, the link graph                         | [Search deeper](docs/concepts.md#the-retrieval-ladder)                      |
+| Feature                 | What you get                                                                                                | Read more                                                            |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| **Drop and watch**      | Copy a file in, or `watch add` a synced Drive or Dropbox folder: each file becomes a cited record           | [Workspace](docs/workspace.md#start-one)                             |
+| **Cited search**        | Every hit carries its level, its score and its source                                                       | [Look inside a brain](docs/concepts.md#the-bundle-is-a-pyramid)      |
+| **Context, map, sweep** | Several phrasings merged; every note on a map; a whole scope read in batches                                | [Finding](#finding)                                                  |
+| **Public and private**  | Public unless a signal says otherwise; `--max-sensitivity public` is a ceiling; open questions wait for you | [Privacy](#privacy)                                                  |
+| **Forget and label**    | "Forget X" hides at once; "make X public" relabels                                                          | [Workspace](docs/workspace.md#start-one)                             |
+| **Gold and statements** | What you declared true ranks first; `statements` lists decision-like turns from saved sessions              | [How it works](#how-it-works)                                        |
+| **Gated writes**        | No note without provenance; rewrites cannot quietly shrink a page                                           | [Why brainkit](#why-brainkit)                                        |
+| **Targets**             | Docs, reports and skills kept current by plan or pull request                                               | [Targets](docs/workspace.md#targets-what-the-brain-is-for)           |
+| **Linked projects**     | Read another repository or folder as context, without copying it                                            | [Links](docs/workspace.md#linked-context-other-projects-and-folders) |
+| **Brains in levels**    | A main brain reads its sub-brains; a project brain reads the brain above it                                 | [Sub-brains](docs/workspace.md#sub-brains-one-brain-over-several)    |
+| **Scheduled research**  | Standing questions re-run; a daily round keeps the brain current                                            | [Schedule](docs/workspace.md#research-on-a-schedule)                 |
+| **Sync without merges** | One machine writes, the others read and queue; the writer role can move                                     | [Several machines](#from-research-to-a-public-skill)                 |
+| **Any agent**           | A skill and plugin for Claude Code, a pointer for `AGENTS.md`, an MCP server                                | [Agents](#use-it-from-your-agent)                                    |
 
 Measured on 20 fixed questions, Claude and Codex each consulted the brain 20/20
 times and answered 20/20 right:
 [method and caveats](docs/concepts.md#do-agents-actually-use-it).
+
+## Finding
+
+| Command                          | What it does                                                                                                                                                                                                      |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `context "<question>" "<again>"` | Searches every phrasing and merges the hits (10 by default). Says how many notes matched in all and under which map branches the ones not shown are. Exits 0 when nothing matches, and names the nearest branches |
+| `map [<branch>]`                 | Everything the brain holds, a step at a time: titles, counts and dates. Every note is on some branch                                                                                                              |
+| `sweep start/read/done/status`   | Full context means every note in scope: the scope is cut into batches, each written to a file, and the account says what was and was not read                                                                     |
+
+## Privacy
+
+Two words: `public` and `private`. New material is public unless one of these
+says otherwise; the first that applies decides.
+
+| Signal                                                                                                                               | Result                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------ |
+| You said so (`capture --private`, `--public`, `label <id> private`)                                                                  | What you said                              |
+| It came through agent sessions, chat exports, mail or an agent's connector                                                           | Private (a connector can be marked public) |
+| Its folder or source is marked private (`drop/private/`, a private path, a watched folder; a new watched folder is asked about once) | Private                                    |
+| It names a term on your private list (`privacy term "Acme Corp"`)                                                                    | Private                                    |
+| The whole brain is private (`privacy default private`)                                                                               | Private                                    |
+| It marks itself ("confidential", "under NDA")                                                                                        | A guess: kept private, and you are asked   |
+
+A private note can carry a use note
+(`capture offer.pdf --use "the numbers; never name the client"`); a hit shows
+`private · use: …`, or `private · no note: do not quote or reuse; ask first`.
+The note guides the agent and opens no gate. `questions` lists what waits for
+you, `answer <id> <word>` settles it. The older words `client`, `internal` and
+`restricted` still work and read as private; no stored label is rewritten.
+
+In the folder of a public output (a target whose `audience` is `public`), reads
+show public notes only, so nothing private is carried into it; `--show-private`
+lifts that for one command, on your word.
 
 ## From research to a public skill
 
@@ -140,10 +176,10 @@ remembers, [skillskit](https://github.com/Paldom/skillskit) packages.
 | Step                        | You do                                                                | What to know                                                                      |
 | --------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
 | 1. Research                 | Type a topic in the researchkit UI, or say "Research X"               | Many AI search providers in parallel: one cited report plus archived sources      |
-| 2. Save to the brain        | Pick a brain in the UI's **Brain** list, or copy the run into `drop/` | Private until you label it; a source cited by five runs stays one note            |
+| 2. Save to the brain        | Pick a brain in the UI's **Brain** list, or copy the run into `drop/` | Public unless something marks it private; a source cited by five runs is one note |
 | 3. Develop in a target repo | Add a `[targets.<name>]` block, or skillskit's `/create-skill-repo`   | `brainkit update <target>` plans the change, or opens one rolling pull request    |
 | 4. Publish a skill          | skillskit's `/publish-repo`                                           | History goes public too; the leak check catches quotations, not paraphrase        |
-| 5. Sync machines            | `brainkit setup <project> --join <writer-host>:brains/<project>`      | One writer, no merge, so no merge conflicts: a hand edit on a mirror is set aside |
+| 5. Several machines         | `brainkit setup <project> --join <host>:brains/<project>`             | One writer, many mirrors, no merge; `brainkit role writer` moves the writer       |
 
 <details>
 <summary><b>1. Set up and research</b></summary>
@@ -151,13 +187,8 @@ remembers, [skillskit](https://github.com/Paldom/skillskit) packages.
 Do this first on the machine that is always on, if you have one: the machine
 that sets a brain up is the one that owns it (see step 5).
 
-```bash
-uv tool install git+https://github.com/Paldom/brainkit            # the brain
-claude plugin marketplace add Paldom/brainkit && claude plugin install brainkit@brainkit   # Claude Code
-```
-
-Open your project in your agent and say **"Set up a brain for this project"**.
-That is the whole setup: a workspace in `~/brains/<project>`, the repository
+Install as in the [quick start](#quick-start), then say **"Set up a brain for
+this project"**. That gives a workspace in `~/brains/<project>`, the repository
 linked to it, a `drop/` folder, one timer. `<project>` is the name setup prints:
 the repository folder's name, lowercased, with anything that is not a letter or
 digit turned into a hyphen. In an agent other than Claude Code, run
@@ -191,8 +222,9 @@ uv sync --all-extras && cp .env.example .env                       # put one pro
 | Finder             | Copy anything into `~/brains/<project>/drop/`                                                                                   | Filed within minutes; your file stays where it was |
 | Your agent         | "Remember this" / "remember this page"                                                                                          | Kept verbatim, with its source                     |
 
-Everything new is **private** (`restricted`) until you say
-`brainkit label <id> public`. A source cited by five runs stays one note.
+Everything new is **public** unless a [signal](#privacy) marks it private;
+`brainkit label <id> private` changes one note. A source cited by five runs
+stays one note.
 
 </details>
 
@@ -235,7 +267,7 @@ with `npx skills add <owner>/<repo>`.
 | **History goes public too**          | Everything ever pushed becomes visible, and cannot be taken back. Scan the full history (gitleaks, trufflehog)                                                                                                                                  |
 | **Private notes in a public repo**   | `brainkit --workspace <project> targets <target> --check` (works as a `pre-push` hook). It checks what you are about to push, not the history already published                                                                                 |
 | **Paraphrase slips through**         | The leak check catches quotations (eight words in a row), not rewording. Read what goes out                                                                                                                                                     |
-| **Research is private by default**   | Open single runs with skillskit's `open_research.py`; archived pages stay private. Never cite a brain path in a skill                                                                                                                           |
+| **Know what is private**             | `brainkit privacy` shows how this brain decides. In a brain kept private as a whole, open single runs with skillskit's `open_research.py`. Never cite a brain path in a skill                                                                   |
 | **Licensed or personal source text** | Research materials can carry it. A fact enters a skill as cleaned text with its public source                                                                                                                                                   |
 | **"Validated" needs evidence**       | `make release-check`: an unmeasured skill may not be called validated                                                                                                                                                                           |
 | **The brain stays private**          | It is not pushed anywhere unless you set `[git] mode = "remote"`, and then only to a remote confirmed private (`[git] visibility` changes that). Publishing a target does not publish the brain; a public target must say `audience = "public"` |
@@ -243,72 +275,76 @@ with `npx skills add <owner>/<repo>`.
 </details>
 
 <details>
-<summary><b>5. Sync with another machine, and conflicts</b></summary>
+<summary><b>5. Several machines: one writer, many mirrors</b></summary>
+
+One machine is the **writer**: it files what arrives, runs the jobs and alone
+changes the brain. Every other machine is a **mirror**: it reads everything, and
+what you capture there is queued for the writer. Nothing is merged.
 
 ```mermaid
 flowchart LR
     L["💻 laptop (mirror)<br/>reads everything<br/>queues what it captures"] -->|"push: inbox, sessions, state"| W["🖥 always-on machine (writer)<br/>the only one that writes the brain"]
-    W -->|"pull: brain, raw, drafts, rules, profile,<br/>other machines' sessions"| L
+    W -->|"pull: brain, raw, drafts, rules, profile,<br/>other machines' sessions and cards"| L
 ```
 
-The machine that ran the first setup is the **writer**. On every other machine,
-install brainkit as in step 1 but do not set up a brain of its own; join the
-writer's, from inside that machine's checkout of the repository (it needs
-`rsync` and key-based `ssh` to the writer):
+Who is who is written in the brain: `[sync] writer` and `term` in
+`brainkit.toml`, and a card per machine (`state/<machine>/machine.json`: name,
+role, address, last seen) that travels with every sync. A machine's name is
+pinned at `setup` in `~/.config/brainkit/config.toml`. The first machine set up
+writes until you move the role. Join from the new machine's checkout of the
+repository; it needs `rsync` and key-based `ssh` to the writer.
 
 ```bash
-brainkit setup <project> --join <writer-host>:brains/<project>
+brainkit setup <project> --join <host>:brains/<project>   # add a machine (the only address you type)
+brainkit machines                # who writes, who mirrors, when each was last seen (--check: is the writer reachable)
+brainkit role writer             # run on the machine that should write: the old writer hands over
+brainkit role writer --force     # the old writer is gone: it asks first; --yes carries it out
 ```
-
-The writer owns the brain; the others push what they captured and pull the rest
-every five minutes. **There is no merge, so there are no merge conflicts.** What
-happens instead:
 
 | Situation                                               | What happens                                                                                                                                                                                                                                                                                             |
 | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | You drop, remember or research on a mirror              | Queued in its inbox; the writer takes it in at the next sync and files it within about a quarter of an hour (researchkit says "queued")                                                                                                                                                                  |
-| You are offline, or the writer is unreachable           | Reading works, captures queue, the next sync drains them. A skip, not an error                                                                                                                                                                                                                           |
+| You are offline, or the writer is unreachable           | Reading works, captures queue, the next sync (every five minutes) drains them. A skip, not an error                                                                                                                                                                                                      |
+| The writer moved to another machine                     | `term` rises by one at every change of writer. At its next sync a mirror reads the profile of the machine it knows, sees a higher term with another writer, looks up that writer's card, points itself there and carries on                                                                              |
+| You took over with `--force` and the old writer returns | It finds the higher term and becomes a mirror. First it keeps a full copy of what it held in `.brainkit/replaced/`, then it sends the new writer every original that one lacks. Nothing is deleted                                                                                                       |
+| Two machines say they write at the same term            | Both stop writing and say so at every session start; captures wait in the inbox. Name one: `brainkit role writer --force --yes` on it, and the other follows                                                                                                                                             |
 | You edit a brain note by hand on a mirror               | Your copy is set aside in `.brainkit/conflicts/` and the writer's replaces it, usually by the background sync, silently: `brainkit doctor` points you to the folder                                                                                                                                      |
 | The folder already held notes before its first sync     | They are copied to `.brainkit/conflicts/` first                                                                                                                                                                                                                                                          |
 | Two machines send different research runs with one name | Both are kept; the second as `<name>-<8 characters>`. Dropped into `drop/`, the second is skipped: rename its folder                                                                                                                                                                                     |
 | Two machines claim the same machine name                | Sync refuses until one is renamed                                                                                                                                                                                                                                                                        |
 | You forget or relabel on a mirror                       | Forgetting hides at once and travels with sync. A relabel is done on the writer right away, or not at all if it is unreachable                                                                                                                                                                           |
 | Brain and your own edits meet in a target repo          | The update is its own branch and one rolling pull request, which you merge like any other (resolving a Git conflict there if both changed a line). Your checkout is left alone, and the next agent is shown your edits to what the last update wrote, once they are on the branch the update starts from |
-| The writer should be another machine                    | By hand: sync everything first, then name the new machine as `[sync] writer` in `brainkit.toml` on every machine, and on every other machine set `[sync] peer` in `.brainkit/local.toml` to `<new-writer-host>:brains/<project>`. Machines whose profiles name different writers refuse to sync          |
 
 </details>
 
 <details>
 <summary><b>Watch the 90-second animated tour</b></summary>
 
-![An animated tour: scattered project knowledge becomes one cited wiki in Git; dropped files are kept as they were, every note names its source, a question returns its citation, a ceiling keeps private notes out of public work, targets are updated by plan or pull request, and a daily round keeps it current](docs/demo/tutorial.gif)
+![An animated tour: scattered project knowledge becomes one cited brain in Git; dropped files are kept as they were, every note names its source, a question returns its citation, a ceiling keeps private notes out of public work, targets are updated by plan or pull request, and a daily round keeps it current](docs/demo/tutorial.gif)
 
 </details>
 
 ## Why brainkit
 
-|                                       | A notes file kept by hand  | A vector-database RAG service | brainkit                                                    |
-| ------------------------------------- | -------------------------- | ----------------------------- | ----------------------------------------------------------- |
-| Where it lives                        | One file in the repository | A database and a service      | Markdown in a folder, in Git                                |
-| An answer names its source            | Only if you wrote it down  | Depends on the pipeline       | Always: a hit prints its record or URL                      |
-| Private notes kept out of public work | By hand                    | Depends on the service        | A sensitivity label on every note, a ceiling on every read  |
-| Finds a paraphrase                    | No                         | **Yes, its strength**         | Weaker: search is lexical by default, embeddings are opt-in |
-| Keeps docs current                    | No                         | Not its job                   | Targets: a plan, or one rolling pull request                |
+|                                       | A notes file kept by hand  | A vector-database RAG service | brainkit                                                     |
+| ------------------------------------- | -------------------------- | ----------------------------- | ------------------------------------------------------------ |
+| Where it lives                        | One file in the repository | A database and a service      | Markdown in a folder, in Git                                 |
+| An answer names its source            | Only if you wrote it down  | Depends on the pipeline       | Always: a hit prints its record or URL                       |
+| Private notes kept out of public work | By hand                    | Depends on the service        | A label on every note, a ceiling on every read               |
+| Finds a paraphrase                    | No                         | **Yes, its strength**         | Weaker: search is lexical; `context` takes several phrasings |
+| Keeps docs current                    | No                         | Not its job                   | Targets: a plan, or one rolling pull request                 |
 
 <details>
 <summary><b>The eight reasons, one line each</b></summary>
 
-- **Portable.** A brain is a folder of markdown in Git: clone it, fork it, hand
-  it to another agent or machine.
-- **More than a wiki.** The bundle is what the knowledge is; the retrieval
-  ladder is how it is found.
+- **Portable.** A folder of markdown in Git: clone it, fork it, hand it on.
+- **More than a wiki.** The bundle holds it; search, map and sweep find it.
 - **Gated writes.** A note enters only with provenance; a rewrite cannot shrink
   it by more than 30% and keeps its history.
 - **Trust labels, not trust claims.** Hits are labelled `derived`, `unsourced`
-  or `superseded`, and flagged for hidden text, injection-shaped text and
-  credentials.
-- **Cited retrieval.** A source hit prints its URL; the bundled skill tells
-  agents to answer with provenance.
+  or `superseded`, and flagged for hidden or injection-shaped text and secrets.
+- **Cited retrieval.** A source hit prints its URL; the skill asks for
+  citations.
 - **Idempotent ingestion.** A source cited by five runs stays one note.
 - **Zero runtime dependencies.** Standard-library Python 3.11+; caches under
   `.brainkit/` can be deleted at any time.
@@ -317,7 +353,7 @@ happens instead:
 
 </details>
 
-How the bundle, the write gate and the retrieval ladder work, and
+How the layers, the write gate and the retrieval ladder work, and
 [the ideas behind it](docs/concepts.md#the-ideas-behind-it):
 [docs/concepts.md](docs/concepts.md).
 
@@ -330,21 +366,31 @@ brainkit --workspace acme mcp          # for an app with no shell: name the work
 ```
 
 Claude Code gets a plugin with a skill; Codex, Gemini, Grok and Kimi read the
-pointer; anything else connects over MCP (stdio, read-only except `capture`).
+pointer; anything else connects over MCP (stdio, read-only except `capture`;
+`context` takes `also`, and there is a `map` tool). A session starts with a
+fixed pointer (how to find, keep and treat private notes) and "The brain now":
+this machine's role, what the brain holds, what arrived, the questions and
+stalled jobs that wait, and the gold. In Claude Code the hook prints both at
+startup, on resume and after a compaction.
 
 ## Commands
 
-| Command                                       | What it does                                                     |
-| --------------------------------------------- | ---------------------------------------------------------------- |
-| `brainkit setup [name]`                       | Workspace, repository link, drop folder, timer                   |
-| `brainkit capture <file>`                     | Keep an original verbatim, with its source                       |
-| `brainkit ingest <run>`                       | Take in a researchkit run                                        |
-| `brainkit search "…"` / `context "…"`         | Ranked, cited hits; `context` adds the descent path and the gaps |
-| `brainkit read <id>` / `verify <id> "quote"`  | Read a note; check a quotation against it                        |
-| `brainkit label <id> <level>` / `forget <id>` | Change who may read a note; hide it                              |
-| `brainkit targets` / `update <target>`        | How far behind each target is; bring it up to date               |
-| `brainkit sync` / `doctor`                    | Exchange with the writer; what this machine has and lacks        |
-| `brainkit pointer` / `mcp`                    | Tell coding agents the brain exists; serve it to any MCP client  |
+| Command                                               | What it does                                                                                      |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `brainkit setup [name]` / `subs add <name>`           | Workspace, repository link, drop folder, timer; name a sub-brain (`setup --under MAIN` does both) |
+| `brainkit capture <file>`                             | Keep an original verbatim, with its source (`--private`, `--public`, `--use`, `--gold`)           |
+| `brainkit ingest <run>`                               | Take in a researchkit run                                                                         |
+| `brainkit search "…"` / `context "…" "…"`             | Ranked, cited hits; `context` merges phrasings, adds the descent path and the gaps                |
+| `brainkit map [branch]` / `sweep start [branch]`      | Walk everything the brain holds; read a whole scope in batches                                    |
+| `brainkit read <id>` / `verify <id> "quote"`          | Read a note; check a quotation against it                                                         |
+| `brainkit label <id> public\|private` / `forget <id>` | Change who may read a note; hide it                                                               |
+| `brainkit privacy` / `questions` / `answer`           | How the brain decides what is private; what waits for you; your answer                            |
+| `brainkit gold [id]` / `statements`                   | Declare or list gold; list decision-like turns from saved sessions (`--keep <id>` files one)      |
+| `brainkit watch add <folder>` / `drop`                | Watch a folder elsewhere on the machine; take in the drop folder now                              |
+| `brainkit targets` / `update <target>`                | How far behind each target is; bring it up to date                                                |
+| `brainkit machines` / `role writer`                   | Who writes and who mirrors; make this machine the writer                                          |
+| `brainkit sync` / `doctor`                            | Exchange with the writer; what this machine has and lacks                                         |
+| `brainkit pointer` / `mcp`                            | Tell coding agents the brain exists; serve it to any MCP client                                   |
 
 Every command takes `--workspace NAME` or `--brain DIR`; read commands take
 `--json`. Exit codes: `0` success, `1` could not do it, `2` usage or
@@ -352,13 +398,14 @@ configuration. Full reference: [docs/commands.md](docs/commands.md).
 
 ## Limitations
 
-- **Search is lexical by default.** Paraphrase recall is the weak spot (about
-  0.6 held-out); `--vectors` helps, at a cost to exact lookup.
+- **Search is lexical.** No vector search; paraphrase recall is the weak spot
+  (about 0.6 held-out). Give `context` several phrasings.
+- **Privacy signals are rules.** A private text that carries none is filed as
+  public: say `--private`, or keep the whole brain private.
 - **Checks are mechanical.** A quoted literal must occur in a source; nothing
-  checks that the claim is true. Review is the default for that reason.
-- **The leak check catches quotations, not paraphrase.** Read what goes public.
-- **Session capture is Claude Code only.** Other agents reach the brain through
-  the pointer and MCP, but their conversations are not recorded.
+  checks that a claim is true, and the leak check misses paraphrase.
+- **Sessions of Claude Code and the Codex CLI are captured.** Other agents read
+  the brain through the pointer and MCP; their conversations are not recorded.
 - **Forgetting hides; only `forget --purge --yes` deletes**, and Git history
   keeps a page that was committed.
 
@@ -372,7 +419,7 @@ The full lists: [concepts](docs/concepts.md#limits) ·
 | [Visuals](docs/demo/README.md)         | How the demo, the illustration and the tour are generated                                                                                                                                  |
 | [Workspace guide](docs/workspace.md)   | Capture, sessions, sync, jobs, targets, research                                                                                                                                           |
 | [Command reference](docs/commands.md)  | Every command and flag                                                                                                                                                                     |
-| [How brainkit works](docs/concepts.md) | The bundle, the write gate, the retrieval ladder, the evidence                                                                                                                             |
+| [How brainkit works](docs/concepts.md) | The layers, the write gate, privacy, machines, finding, evidence                                                                                                                           |
 | Design records                         | [Workspaces](docs/design/001-workspace.md) · [targets](docs/design/002-targets.md) · [links and privacy](docs/design/003-links-and-privacy.md) · [ranking decisions](docs/eval/decisions/) |
 
 ## Contributing

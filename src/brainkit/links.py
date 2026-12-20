@@ -479,7 +479,11 @@ def _scan_one(ws: Workspace, link: Link, run: Run) -> Scan:
         if known.get(relative) == digest and relative not in gone and not again:
             current[relative] = digest
             continue
-        if "secret" in trust.labels(data.decode("utf-8", errors="replace")):
+        # (As the record would say it, too: a mail's body may be encoded.)
+        from brainkit import drop  # (drop reads this module)
+
+        plain = data.decode("utf-8", errors="replace")
+        if "secret" in trust.labels(f"{plain}\n{drop._readable(path, data)}"):
             skipped += 1  # looks like a credential: never taken
             continue
         modified = dt.datetime.fromtimestamp(path.stat().st_mtime, dt.UTC)

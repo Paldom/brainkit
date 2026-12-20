@@ -555,11 +555,22 @@ class TestWhatReviewFound:
         assert links.scan(ws)[0].captured == 3
         bronze.normalize(ws)
         assert 'sensitivity: "restricted"' in body_of(ws, "README.md")
-        # and again with the follower's memory gone: raw/ says what it is held as
+        # A source that is later called LESS private does not take what is
+        # already held along: seeing a file again never lowers its label (that
+        # is the owner's to say, note by note, with `brainkit label`).
         (ws.state / "links" / "proj.json").unlink()
         ws = linked(ws, project, 'sensitivity = "client"\n')
-        assert links.scan(ws)[0].captured == 3
-        assert {i.latest.sensitivity for i in bronze.items(ws)} == {"client"}
+        assert links.scan(ws)[0].captured == 0
+        assert {i.latest.sensitivity for i in bronze.items(ws)} == {"restricted"}
+        # A file that is new under the new setting gets it.
+        write(project, "docs/new.md")
+        assert links.scan(ws)[0].captured == 1
+        assert sorted(i.latest.sensitivity for i in bronze.items(ws)) == [
+            "client",
+            "restricted",
+            "restricted",
+            "restricted",
+        ]
 
     def test_raw_is_the_memory_when_the_followers_state_is_lost(
         self, ws: Workspace, project: Path

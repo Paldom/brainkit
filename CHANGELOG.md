@@ -8,6 +8,178 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-20
+
+No model writes pages inside brainkit any more. A brain is the originals
+(`raw/`), one note per original, and, only if the owner declares some, gold. New
+material is public unless something marks it private.
+
+### Added
+
+- **Two privacy words, `public` and `private`.** New material is public unless a
+  signal says otherwise, and the first that applies decides: the owner said so;
+  it came through sessions, chat exports, mail or an agent's connector; its
+  source or folder is marked private; it names a term on the owner's private
+  list; the whole brain is private; or it marks itself ("confidential", "under
+  NDA"), which is a guess, so the item is kept private and the owner is asked.
+- **`capture --private | --public | --use TEXT`** and
+  **`label ID public|private [--use TEXT]`**: a private note can say what may be
+  used from it, in the owner's words. A private hit shows `private · use: …` or
+  `private · no note: do not quote or reuse; ask first`.
+- **`brainkit privacy`** shows how the brain decides and changes it:
+  `privacy default public|private`, `privacy term TEXT`, `privacy path PATH`,
+  `privacy source NAME public|private [--use TEXT]`, `privacy research`.
+- **`brainkit questions`** and **`brainkit answer ID WORD`**: what brainkit
+  cannot decide waits as a question in `state/<machine>/questions.json`, and the
+  safe choice is in force until the owner answers.
+- **`context` takes several phrasings** (`context "<question>" "<another>" …`)
+  and merges the hits. It says how many notes matched in all and under which map
+  branches the ones not shown are.
+- **`brainkit map [BRANCH]`** walks everything the brain holds, a step at a
+  time: titles, counts and dates. Every note is on some branch.
+- **`brainkit sweep start|read|done|status`** reads every note in a scope in
+  batches and keeps an account of what was read and what was not.
+- MCP: `context` takes `also`, and there is a `map` tool.
+- **Machines.** `brainkit machines` lists the writer and the mirrors from the
+  cards each machine publishes (`state/<machine>/machine.json`).
+  `brainkit role writer`, run on the machine that should write, hands the role
+  over; `role writer --force --yes` takes over from a writer that is gone, and
+  nothing the old writer held is deleted. The profile holds `[sync] term`, a
+  counter that rises at every change of writer; a mirror follows a moved writer
+  at its next sync, and two writers at the same term stop and ask.
+- **`brainkit watch add FOLDER`** watches a folder elsewhere on the machine (a
+  synced Drive or Dropbox folder) like the drop folder, with one question per
+  folder about its privacy and an optional use note (`watch set`, `watch scan`).
+- Connector sources (`[sources.*]`) take `privacy`, `use` and `tools`: the
+  read-only tools of the connector, by name.
+  **`brainkit sources add NAME --kind KIND --tool mcp__SERVER__TOOL`** writes
+  one, and the pull job gives the agent exactly those tools; no
+  `[agent] args_pull` is written by hand for Claude Code.
+- **Codex CLI sessions** run in the workspace or its repositories are captured
+  by the scheduled pass (`~/.codex/sessions`, or `$CODEX_HOME`).
+- An eval stratum for the owner's own records: ten records among the research
+  corpus are each found first when asked for in their own words; in other words
+  they are found once a second phrasing is given.
+- **Gold.** `capture FILE --gold` and `gold ID` declare an original to be true
+  in the owner's words. Only the owner's command creates gold; it is shown at
+  session start, comes first among matching hits, and is also read from the
+  brain above.
+- **Replaced, not deleted.** `gold NEW --replaces OLD` writes down that one
+  captured original takes the place of another: the older one is kept, labelled
+  replaced, no longer gold, last in a search and left out of `context`. A kept
+  statement that corrects an earlier kept statement of the same session
+  ("Actually, …") replaces it by the same rule; when it could mean more than
+  one, both stay.
+- **`brainkit statements`** lists turns in saved sessions that read like a
+  decision or a correction, as candidates; `--keep ID` files one, and
+  `[sessions] statements = true` files all.
+- The session start is a fixed pointer (how to find, keep and treat private
+  notes) followed by "The brain now": the machine's role, what the brain holds,
+  what arrived, waiting questions, stalled scheduled jobs and gold. The hook
+  also fires after a compaction.
+- **Sub-brains.** A main brain can name other workspaces as its sub-brains
+  (`[subs.<name>]` in its profile, `brainkit subs add NAME`, or
+  `brainkit setup NAME --under MAIN`). `search`, `context` and the MCP tools
+  then put a question to each of them as well and merge the answers by rank; a
+  hit from a sub-brain names it (`brain`), and is read and verified with
+  `--sub NAME` (MCP: the `brain` argument). A sub-brain stays an ordinary
+  workspace: writing never crosses, each keeps its own sync, labels and
+  forgotten list, and an optional `max_sensitivity` caps what the main brain may
+  read of it. Agent jobs read no sub-brain; the quotation check on target
+  updates looks through them. `--no-subs` or `BRAINKIT_NO_SUBS=1` reads the main
+  brain alone. A project brain also reads the brain above it (the workspace that
+  names it as a sub-brain), with nothing to configure. Guide:
+  [Sub-brains](docs/workspace.md#sub-brains-one-brain-over-several).
+
+### Changed
+
+- **`context` returns 10 hits by default** (it was 5) and exits 0 when nothing
+  matches, naming the nearest map branches instead.
+- **In the folder of a public output, reads show public notes only.** Where a
+  target's `audience` is `public`, `search`, `context`, `map`, `sweep`, `read`,
+  `verify` and the MCP server read under a `public` ceiling when run in that
+  target's folder, and the session start there shows no titles and no gold.
+  `--show-private` lifts it for one command, on the owner's word. A brain whose
+  research notes still carry an older setup's `restricted` label shows nothing
+  of them there until `brainkit privacy research public` is run.
+- **`ingest-notes` no longer lowers a page's label**, whatever the file says of
+  itself, and no longer files a `type: record` page: `label` and `capture` do
+  those. A frontmatter key written with spaces around it is refused.
+- **Only `drop/private/` labels what is put in it.** `drop/public/` and the
+  other folder names are ordinary folders now, and an edited dropped file is
+  judged again.
+- A record nobody dated has no `published` date; it used to get the day it was
+  captured. `captured` still says when it was kept.
+- Search order: gold, then statements the owner kept, then everything else, then
+  notes another note replaces. Gold and statements come first only when they
+  match at least half of what was asked.
+- **`setup` no longer makes new material private.** A brain whose profile
+  already says `[intake] sensitivity = "restricted"` stays private as a whole
+  and gets one queued question about it: existing brains do not flip.
+- The older labels `client`, `internal` and `restricted` are still accepted and
+  read as private. No stored label is rewritten.
+- The per-level listing files `notes/<level>/index.md` are removed at the next
+  index build. The root `index.md` stays, and `brainkit map` replaces the
+  listings.
+- `setup` pins the machine's name in `~/.config/brainkit/config.toml`.
+- `proposals` now holds target-update plans only.
+- The README and `docs/concepts.md` describe the layers, privacy, finding and
+  machines as they are now.
+
+### Removed
+
+- **Vector search** (`--vectors`). Search is lexical; give `context` several
+  phrasings instead.
+- **The `compile` and `dream` agent jobs** and the page proposals they made. A
+  profile that still names them is accepted, and those jobs are ignored.
+- **`session resume`.**
+- **Category and entity pages.** A research run's landscape is a short section
+  of its own note now: names by category, the most-cited first. `rebuild`
+  removes the pages an older brain holds, for runs whose pack is kept in
+  `raw/research/`.
+- **The commands `init`, `index`, `list`, `export` and `tombstone`.** `setup`
+  (with `--dir`) creates a workspace, `rebuild` re-derives the index, `map`
+  lists what the brain holds, `forget <channel:id>` hides a captured item that
+  is gone at its source, and `doctor`, run outside any workspace, names the
+  workspaces this machine knows (`workspaces` stays, undocumented, for scripts
+  that read its `name<TAB>folder` lines). There is no `llms.txt` export any
+  more.
+
+### Fixed
+
+- Seeing the same bytes again could lower an item's privacy label.
+- An approved target plan could carry a note that was made private afterwards.
+- A forgotten note's title lived on in a per-level listing.
+- `use` and `gold` could be set by an ordinary import.
+- A public topic listed the titles of report sections that were made private.
+- A hit named its parent note even when the reader could not see that note.
+- A workspace whose profile names no writer can no longer be joined (each
+  machine took itself for the writer).
+- A machine whose host name changed could end up with no writer; the name is
+  pinned now.
+
+### Known limits
+
+- A writer that was replaced while it slept can file for up to 15 minutes before
+  it looks at its peers again; it then keeps a full copy and re-sends what only
+  it held. What it re-sends is ordered by its own times, so a later edit, label
+  or gold mark made there can stand over an earlier one made on the new writer.
+  Nothing is deleted, and the owner is told what differed.
+- Two mirrors that capture the same item before the writer has filed either are
+  admitted machine by machine: the later, public one can stand over the earlier,
+  private one. A mirror that captures A, B, A under one id between two syncs
+  loses the last A.
+- A research run is readable for the moment between the writing of its notes and
+  the privacy pass that ends the same ingest. A run that was run again in place
+  after its pack was stored keeps the first copy in `raw/research/`.
+- The quotation check compares added lines, not runs of words that span an old
+  and a new line. A page imported with its own `content_from` line is taken at
+  its word.
+- The count of what is new since the last session counts a source shared by two
+  research runs once for each.
+- Search is by words: a question that shares no word with a note does not find
+  it unless a second phrasing is given.
+
 ## [0.7.0] - 2026-12-07
 
 ### Added
@@ -707,7 +879,8 @@ frontmatter and regenerate the indexes.
 - Full toolchain: uv packaging, ruff, strict mypy, pytest with branch coverage,
   pre-commit, CI quality gate, and release automation.
 
-[unreleased]: https://github.com/Paldom/brainkit/compare/v0.7.0...HEAD
+[unreleased]: https://github.com/Paldom/brainkit/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/Paldom/brainkit/releases/tag/v0.8.0
 [0.7.0]: https://github.com/Paldom/brainkit/releases/tag/v0.7.0
 [0.6.0]: https://github.com/Paldom/brainkit/releases/tag/v0.6.0
 [0.5.1]: https://github.com/Paldom/brainkit/releases/tag/v0.5.1

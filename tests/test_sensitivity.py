@@ -80,14 +80,15 @@ def test_a_page_keeps_its_label_when_refiled_without_one(
         namespace="gold",
     )
     assert label(brain, "deal") == "restricted"
-    # stating a lower one is the author's decision, and still possible
+    # Stating a lower one does not lower it: what a file says of itself never
+    # makes a page less private (`brainkit label` does, on the owner's word).
     ingest_notes(
         page(src, "deal", 'sensitivity: "client"\n', "A third draft of the deal note."),
         brain,
         namespace="gold",
         force=True,
     )
-    assert label(brain, "deal") == "client"
+    assert label(brain, "deal") == "restricted"
 
 
 @pytest.mark.parametrize(

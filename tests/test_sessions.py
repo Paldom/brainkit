@@ -1,4 +1,4 @@
-"""Sessions: capture into the workspace, listing, resume plans and handoffs.
+"""Sessions: capture into the workspace, listing and handoffs.
 
 Every test runs against a fake Claude Code store in ``tmp_path``; none reads
 ``~/.claude`` and none starts ``claude``.
@@ -6,14 +6,12 @@ Every test runs against a fake Claude Code store in ``tmp_path``; none reads
 
 from __future__ import annotations
 
-import datetime as dt
 import fcntl
 import json
 import os
 import re
 import shutil
 import subprocess
-import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -31,10 +29,6 @@ SID3 = "33333333-3333-4333-8333-333333333333"
 OLD = "2025-03-01T08:00:00.000Z"
 LATER = "2025-03-02T09:30:00.000Z"
 HEAD = "0123456789abcdef0123456789abcdef01234567"
-
-
-def _now() -> str:
-    return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
 
 
 def user(text: str, stamp: str = OLD, **extra: object) -> str:
@@ -196,14 +190,6 @@ def captured_elsewhere(
     (ws.local / "claude-projects.json").unlink()  # nor is its local state
     monkeypatch.setenv("BRAINKIT_MACHINE", "testbox")
     return done.path
-
-
-def snapshot(root: Path) -> dict[str, bytes]:
-    return {
-        path.relative_to(root).as_posix(): path.read_bytes()
-        for path in sorted(root.rglob("*"))
-        if path.is_file()
-    }
 
 
 @pytest.fixture(autouse=True)
@@ -729,23 +715,35 @@ def test_sweep_does_nothing_when_capture_is_off(ws: Workspace, projects: Path) -
     assert not ws.sessions.exists()
 
 
-def test_sweep_leaves_an_installed_copy_of_anothers_session_alone(
+def test_sweep_leaves_a_copy_of_anothers_session_alone(
     ws: Workspace, projects: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    captured_elsewhere(ws, projects, monkeypatch, [user("over there"), assistant("ok")])
-    plan = sessions.plan_resume(ws, SID, run=no_git)
-    sessions.install(plan)
-    assert plan.destination is not None
+    theirs = captured_elsewhere(
+        ws, projects, monkeypatch, [user("over there"), assistant("ok")]
+    )
+    # As an older brainkit left it, when it resumed their session here.
+    local = projects / sessions.project_slug(ws.root) / theirs.name
+    local.parent.mkdir(parents=True)
+    shutil.copyfile(theirs, local)
     assert sessions.sweep(ws, run=no_git) == []  # it is theirs, not ours
     assert not (store(ws) / f"{SID}.jsonl").exists()
     # Continued here by hand under the same id, it now holds something of ours.
-    add(plan.destination, user("continued here"))
+    add(local, user("continued here"))
     found = sessions.sweep(ws, run=no_git)
     assert [done.session_id for done in found] == [SID]
-    assert found[0].path.read_bytes() == plan.destination.read_bytes()
-    # ...and from then on this machine's own copy is the one that resumes.
-    own = sessions.plan_resume(ws, SID, run=no_git)
-    assert (own.new_id, own.source) == ("", store(ws) / f"{SID}.jsonl")
+    assert found[0].path.read_bytes() == local.read_bytes()
+    # ...and from then on this machine's own copy is the one the id means.
+    assert sessions._pick(ws, SID).path == store(ws) / f"{SID}.jsonl"
+
+
+def test_sweep_ignores_a_remembered_directory_that_is_not_a_name(
+    ws: Workspace, projects: Path
+) -> None:
+    write(projects, ws.root, [user("hello")])
+    (ws.local / "claude-projects.json").write_text(
+        json.dumps({str(ws.root): 5}), encoding="utf-8"
+    )
+    assert [done.session_id for done in sessions.sweep(ws, run=no_git)] == [SID]
 
 
 # --- listing ----------------------------------------------------------------
@@ -803,278 +801,54 @@ def test_list_sessions_reads_every_machine_newest_first(
     assert sessions.list_sessions(wsp.init(tmp_path / "empty")[0]) == []
 
 
-# --- resume -----------------------------------------------------------------
+# --- picking one ------------------------------------------------------------
 
 
-def test_plan_resume_picks_by_id_prefix_or_latest(
+def test_a_session_is_picked_by_id_prefix_or_latest(
     ws: Workspace, projects: Path
 ) -> None:
     with pytest.raises(SessionError, match="no sessions have been captured"):
-        sessions.plan_resume(ws)
+        sessions._pick(ws, "")
     older, newer = "aaaa1111-0000", "aaaa2222-0000"
     grab(ws, write(projects, ws.root, [user("older", OLD)], sid=older), sid=older)
     grab(ws, write(projects, ws.root, [user("newer", LATER)], sid=newer), sid=newer)
-    plan = sessions.plan_resume(ws, run=no_git)
-    assert plan == sessions.ResumePlan(
-        session_id=newer,
-        new_id="",
-        cwd=ws.root,
-        argv=["claude", "--resume", newer],
-        source=store(ws) / f"{newer}.jsonl",
-    )
-    assert (plan.destination, plan.warnings) == (None, [])
-    assert (plan.repo_mismatch, plan.conflict) == (False, "")
-    before = snapshot(ws.root)
-    sessions.install(plan)  # this machine's own session needs nothing installed
-    assert snapshot(ws.root) == before
-    assert sessions.plan_resume(ws, "aaaa1", run=no_git).session_id == older
-    assert sessions.plan_resume(ws, older, run=no_git).session_id == older
+    assert sessions._pick(ws, "").session_id == newer
+    assert sessions._pick(ws, "aaaa1").session_id == older
+    assert sessions._pick(ws, older).session_id == older
     with pytest.raises(SessionError, match=f"ambiguous session 'aaaa': .*{newer}"):
-        sessions.plan_resume(ws, "aaaa", run=no_git)
+        sessions._pick(ws, "aaaa")
     with pytest.raises(SessionError, match="unknown session 'zzz'"):
-        sessions.plan_resume(ws, "zzz", run=no_git)
+        sessions._pick(ws, "zzz")
     grab(ws, write(projects, ws.root, [user("exact")], sid="aaaa"), sid="aaaa")
-    assert sessions.plan_resume(ws, "aaaa", run=no_git).session_id == "aaaa"
+    assert sessions._pick(ws, "aaaa").session_id == "aaaa"
 
 
 def test_the_latest_session_is_one_that_has_a_transcript(ws: Workspace) -> None:
     planted(ws, SID2, transcript=None, updated_at=LATER)  # a sidecar ahead of its file
     with pytest.raises(SessionError, match="no sessions have been captured"):
-        sessions.plan_resume(ws, run=no_git)
+        sessions._pick(ws, "")
     planted(ws, SID, updated_at=OLD)
-    assert sessions.plan_resume(ws, run=no_git).session_id == SID
-    with pytest.raises(SessionError, match="has not arrived from mini"):
-        sessions.plan_resume(ws, SID2, run=no_git)
+    assert sessions._pick(ws, "").session_id == SID
 
 
-def test_plan_resume_refuses_what_it_cannot_place(
-    ws: Workspace, tmp_path: Path
-) -> None:
-    planted(ws, SID, repo="api", rel="src")
-    hint = r'add `\[repos\.api\] path = "\.\.\."` to .*/\.brainkit/local\.toml'
-    with pytest.raises(SessionError, match=hint):
-        sessions.plan_resume(ws, SID, run=no_git)
-    ws = map_repos(ws, api=tmp_path / "api")
-    with pytest.raises(SessionError, match="does not exist here"):
-        sessions.plan_resume(ws, SID, run=no_git)
-    (tmp_path / "api" / "src").mkdir(parents=True)
-    assert sessions.plan_resume(ws, SID, run=no_git).cwd == tmp_path / "api" / "src"
-    for unsafe in ("../../etc", "/etc"):
-        planted(ws, SID2, rel=unsafe)
-        with pytest.raises(SessionError, match="unsafe path"):
-            sessions.plan_resume(ws, SID2, run=no_git)
-
-
-def test_another_machines_session_is_forked_and_installed(
-    ws: Workspace, projects: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    now = _now()
-    lines = [user("build it", now), assistant("done", now)]
-    source = captured_elsewhere(ws, projects, monkeypatch, lines, event="SessionEnd")
-    results = source.with_suffix("") / "tool-results"
-    results.mkdir(parents=True)
-    (results / "out.txt").write_text("output", encoding="utf-8")
-    theirs = snapshot(ws.sessions / "other")
-
-    plan = sessions.plan_resume(ws, run=no_git)
-    destination = projects / sessions.project_slug(ws.root) / f"{SID}.jsonl"
-    assert uuid.UUID(plan.new_id).version == 4
-    assert plan == sessions.ResumePlan(
-        session_id=SID,
-        new_id=plan.new_id,
-        cwd=ws.root,
-        argv=["claude", "--resume", SID, "--fork-session", "--session-id", plan.new_id],
-        source=source,
-        destination=destination,
-    )
-    assert sessions.plan_resume(ws, run=no_git).new_id != plan.new_id
-    assert not projects.exists()  # planning changes nothing
-
-    sessions.install(plan)
-    assert destination.read_bytes() == source.read_bytes()
-    assert (destination.with_suffix("") / "tool-results" / "out.txt").is_file()
-    assert not list(destination.parent.glob(".*"))  # no temporary file left
-    stub = sidecar(ws, plan.new_id)
-    assert (stub["forked_from"], stub["machine"]) == (SID, "testbox")
-    assert (stub["first_prompt"], stub["bytes"]) == ("build it", 0)
-    assert stub["project_dir"] == destination.parent.name
-    assert snapshot(ws.sessions / "other") == theirs  # only they write there
-
-    # The fork's first capture keeps the lineage the stub recorded.
-    fork = destination.with_name(f"{plan.new_id}.jsonl")
-    fork.write_bytes(destination.read_bytes() + jsonl([user("carry on", now)]))
-    grab(ws, fork, sid=plan.new_id)
-    record = sidecar(ws, plan.new_id)
-    assert (record["forked_from"], record["first_prompt"]) == (SID, "build it")
-    assert record["bytes"] == fork.stat().st_size
-    listed = {info.session_id: info for info in sessions.list_sessions(ws)}
-    assert listed[plan.new_id].forked_from == SID
-    assert listed[plan.new_id].machine == "testbox"
-    # Installing again must not put the stub back over the real sidecar.
-    sessions.install(plan)
-    assert sidecar(ws, plan.new_id) == record
-    assert destination.read_bytes() == source.read_bytes()
-
-
-def test_install_replaces_a_local_transcript_only_with_one_that_continues_it(
-    ws: Workspace, projects: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    lines = [user("one"), assistant("two")]
-    source = captured_elsewhere(ws, projects, monkeypatch, lines)
-    incoming = source.read_bytes()
-    destination = projects / sessions.project_slug(ws.root) / f"{SID}.jsonl"
-    destination.parent.mkdir(parents=True)
-    # Local holds only the beginning: it is brought up to date.
-    destination.write_bytes(incoming[:40])
-    plan = sessions.plan_resume(ws, SID, run=no_git)
-    assert (plan.destination, plan.conflict) == (destination, "")
-    sessions.install(plan)
-    assert destination.read_bytes() == incoming
-    # Local already goes further than the incoming copy: it is left alone.
-    longer = incoming + jsonl([user("continued here")])
-    destination.write_bytes(longer)
-    plan = sessions.plan_resume(ws, SID, run=no_git)
-    assert plan.conflict == ""
-    sessions.install(plan)
-    assert destination.read_bytes() == longer
-    assert source.read_bytes() == incoming
-
-
-def test_diverged_transcripts_are_both_kept_and_install_refuses(
-    ws: Workspace, projects: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    source = captured_elsewhere(ws, projects, monkeypatch, [user("one")])
-    incoming = source.read_bytes()
-    destination = projects / sessions.project_slug(ws.root) / f"{SID}.jsonl"
-    destination.parent.mkdir(parents=True)
-    local = jsonl([user("something else entirely"), assistant("yes")])
-    destination.write_bytes(local)
-    plan = sessions.plan_resume(ws, SID, run=no_git)
-    assert "already holds a different conversation" in plan.conflict
-    with pytest.raises(SessionError, match="nothing was overwritten"):
-        sessions.install(plan)
-    assert (destination.read_bytes(), source.read_bytes()) == (local, incoming)
-    assert not store(ws).exists()  # no stub for a fork that cannot start
-
-
-def test_install_checks_again_for_a_conflict_that_appeared_after_planning(
-    ws: Workspace, projects: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    captured_elsewhere(ws, projects, monkeypatch, [user("one")])
-    plan = sessions.plan_resume(ws, SID, run=no_git)
-    assert plan.destination is not None and plan.conflict == ""
-    plan.destination.parent.mkdir(parents=True)
-    plan.destination.write_text("different\n", encoding="utf-8")
-    with pytest.raises(SessionError, match="already holds a different conversation"):
-        sessions.install(plan)
-    assert plan.destination.read_text(encoding="utf-8") == "different\n"
-
-
-def test_install_needs_the_source_to_be_in_a_workspace(tmp_path: Path) -> None:
-    source = tmp_path / "loose" / f"{SID}.jsonl"
-    destination = tmp_path / "claude" / "projects" / "p" / f"{SID}.jsonl"
-    plan = sessions.ResumePlan(SID, SID2, tmp_path, ["claude"], source, destination)
-    with pytest.raises(SessionError, match="is not inside a workspace"):
-        sessions.install(plan)
-    assert not destination.parent.exists()
-
-
-def test_resume_installs_into_the_project_directory_claude_code_uses_here(
-    ws: Workspace, projects: Path
-) -> None:
-    planted(ws, SID, ended=True, updated_at=_now())
-    (ws.local / "claude-projects.json").write_text(
-        json.dumps({str(ws.root): "custom-name", "/other": 5}), encoding="utf-8"
-    )
-    plan = sessions.plan_resume(ws, SID, run=no_git)
-    assert plan.destination == projects / "custom-name" / f"{SID}.jsonl"
-    assert plan.warnings == []
-
-
-def test_resume_warns_about_a_stale_or_still_open_origin(
-    ws: Workspace, projects: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    ago = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=25, seconds=5)
-    lines = [user("hello", ago.isoformat())]
-    captured_elsewhere(ws, projects, monkeypatch, lines, event="Stop")
-    plan = sessions.plan_resume(ws, run=no_git)
-    assert plan.warnings == [
-        "copy is 25 minutes old — run `brainkit sync` on the origin machine first",
-        "the origin session did not record an end; it may still be open there",
-    ]
-    assert not plan.repo_mismatch
-    planted(ws, SID2, updated_at="not a time", ended=True)  # age unknown: no guess
-    assert sessions.plan_resume(ws, SID2, run=no_git).warnings == []
-
-
-def test_resume_compares_the_checkout_with_where_the_session_left_it(
-    ws: Workspace,
-    projects: Path,
-    repo: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ws = map_repos(ws, api=repo)
-    lines = [user("hello", _now())]
-    captured_elsewhere(
-        ws,
-        projects,
-        monkeypatch,
-        lines,
-        cwd=repo / "src",
-        event="SessionEnd",
-        run=sessions._run,
-    )
-    mine = tmp_path / "mine"  # this machine's clone of the same repository
-    git(tmp_path, "clone", "-q", str(repo), str(mine))
-    ws = map_repos(ws, api=mine)
-    plan = sessions.plan_resume(ws, SID)  # real git
-    assert plan.cwd == mine / "src"
-    assert plan.destination == (
-        projects / sessions.project_slug(mine / "src") / f"{SID}.jsonl"
-    )
-    assert (plan.warnings, plan.repo_mismatch) == ([], False)
-    # This checkout moves on: the conversation no longer describes it.
-    (mine / "src" / "app.py").write_text("print('mine')\n", encoding="utf-8")
-    git(mine, "commit", "-q", "-am", "local work")
-    plan = sessions.plan_resume(ws, SID)
-    there, here = git(repo, "rev-parse", "HEAD"), git(mine, "rev-parse", "HEAD")
-    assert plan.repo_mismatch
-    assert plan.warnings == [
-        f"the session ran on main@{there[:8]}; {mine / 'src'} is main@{here[:8]}"
-    ]
-
-
-def test_resume_flags_a_directory_that_is_not_that_checkout(
-    ws: Workspace, projects: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    lines = [user("hello", _now())]
-    captured_elsewhere(
-        ws,
-        projects,
-        monkeypatch,
-        lines,
-        event="SessionEnd",
-        run=fake_git("main", HEAD),
-    )
-    plan = sessions.plan_resume(ws, SID, run=no_git)
-    assert plan.repo_mismatch
-    assert plan.warnings == [
-        f"the session ran on main@01234567; {ws.root} is not a git checkout"
-    ]
-    same = sessions.plan_resume(ws, SID, run=fake_git("main", HEAD, " M dirty.py"))
-    assert (same.warnings, same.repo_mismatch) == ([], False)
-    assert sessions.plan_resume(ws, SID, run=fake_git("topic", HEAD)).repo_mismatch
-
-
-def test_this_machines_copy_of_a_shared_id_resumes_in_place(
+def test_this_machines_copy_of_a_shared_id_is_the_one_picked(
     ws: Workspace, projects: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     captured_elsewhere(ws, projects, monkeypatch, [user("hello", LATER)])
     grab(ws, write(projects, ws.root, [user("hello", OLD)]))  # ours, and older
-    plan = sessions.plan_resume(ws, SID, run=no_git)
-    assert (plan.new_id, plan.source) == ("", store(ws) / f"{SID}.jsonl")
-    assert plan.argv == ["claude", "--resume", SID]
+    info = sessions._pick(ws, SID)
+    assert (info.machine, info.path) == ("testbox", store(ws) / f"{SID}.jsonl")
+
+
+def test_a_fork_keeps_its_lineage_when_it_is_captured(
+    ws: Workspace, projects: Path
+) -> None:
+    # The sidecar an older brainkit wrote when it forked another machine's session.
+    planted(ws, SID2, machine="testbox", transcript=None, forked_from=SID, bytes=0)
+    grab(ws, write(projects, ws.root, [user("carry on")], sid=SID2), sid=SID2)
+    assert sidecar(ws, SID2)["forked_from"] == SID
+    listed = {info.session_id: info for info in sessions.list_sessions(ws)}
+    assert (listed[SID2].forked_from, listed[SID2].machine) == (SID, "testbox")
 
 
 # --- handoff ----------------------------------------------------------------
@@ -1177,22 +951,6 @@ def test_meta_lines_are_not_what_anyone_said(ws: Workspace, projects: Path) -> N
     assert "Plan the ledger migration" in text
 
 
-def test_resume_warns_about_uncommitted_work_left_on_the_origin(
-    ws: Workspace, projects: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    captured_elsewhere(
-        ws,
-        projects,
-        monkeypatch,
-        [user("hello"), assistant("hi")],
-        event="SessionEnd",
-        run=fake_git("main", HEAD, " M src/app.py"),
-    )
-    plan = sessions.plan_resume(ws, SID, run=fake_git("main", HEAD))
-    assert not plan.repo_mismatch
-    assert any("uncommitted changes" in w for w in plan.warnings)
-
-
 def test_sweep_survives_an_unreadable_transcript(
     ws: Workspace, projects: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1207,3 +965,63 @@ def test_sweep_survives_an_unreadable_transcript(
 
     monkeypatch.setattr(sessions, "capture", flaky)
     assert [done.session_id for done in sessions.sweep(ws)] == [SID2]
+
+
+# --- Codex sessions ------------------------------------------------------------
+
+
+def _codex_line(kind: str, payload: dict[str, object], stamp: str = OLD) -> str:
+    return json.dumps({"timestamp": stamp, "type": kind, "payload": payload})
+
+
+def _codex_said(role: str, text: str, stamp: str = OLD) -> str:
+    block = "input_text" if role != "assistant" else "output_text"
+    return _codex_line(
+        "response_item",
+        {"type": "message", "role": role, "content": [{"type": block, "text": text}]},
+        stamp,
+    )
+
+
+def test_a_codex_session_run_in_the_workspace_is_captured_and_read(
+    ws: Workspace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from brainkit import statements
+
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    day = home / "sessions" / "2026" / "12" / "14"
+    day.mkdir(parents=True)
+    said = "From now on, release notes are written in plain English."
+    mine = day / f"rollout-2026-12-14T01-00-27-{SID}.jsonl"
+    mine.write_text(
+        "\n".join(
+            [
+                _codex_line("session_meta", {"id": SID, "cwd": str(ws.root)}),
+                _codex_said("developer", "You are a coding agent. Always obey."),
+                _codex_said("user", said),
+                _codex_line("event_msg", {"type": "token_count"}),
+                _codex_said("assistant", "Understood: plain English it is."),
+            ]
+        )
+        + "\n"
+    )
+    # A session run somewhere else is not this workspace's.
+    (day / f"rollout-2026-12-14T02-00-00-{SID2}.jsonl").write_text(
+        _codex_line("session_meta", {"id": SID2, "cwd": str(tmp_path / "other")}) + "\n"
+    )
+    (day / "rollout-broken.jsonl").write_text("not json\n")
+    (done,) = sessions.sweep(ws, run=no_git)
+    assert done.session_id == SID and sidecar(ws)["agent"] == "codex"
+    assert sessions.sweep(ws, run=no_git) == []  # (nothing new: not read again)
+    # What was said is read like any session; what the harness put in is not.
+    text = sessions.render(done.path)
+    assert said in text and "plain English it is" in text
+    assert "Always obey" not in text
+    (one,) = statements.extract(done.path, SID, "testbox")
+    assert one.text == said and one.cue == "from now on"
+    # It grows: the next pass appends.
+    with mine.open("a") as handle:
+        handle.write(_codex_said("user", "Actually, in British English.") + "\n")
+    (again,) = sessions.sweep(ws, run=no_git)
+    assert again.appended > 0 and not again.sealed

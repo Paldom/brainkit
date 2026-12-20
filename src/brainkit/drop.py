@@ -3,12 +3,11 @@
 Nothing is typed. Each machine watches its own ``drop/``; a file that is new or
 changed, and has stopped changing, is captured into bronze like any other
 original (channel ``drop``, id = ``<machine>/<its path below the folder>``, so
-two machines' files never pass for one another), labelled ``[intake]
-sensitivity`` (``restricted`` unless the profile says otherwise). A top-level
-folder named after a label (``drop/public/``, ``drop/client/``,
-``drop/internal/``, ``drop/restricted/``) labels what is put in it. A folder
-holding a ``result.json`` is a finished researchkit run and goes through the
-research ingest instead.
+two machines' files never pass for one another). It is public unless something
+says otherwise (:func:`brainkit.privacy.decide`). A top-level folder named
+after a label (``drop/private/``, ``drop/public/``, and the older words) labels
+what is put in it. A folder holding a ``result.json`` is a finished researchkit
+run and goes through the research ingest instead.
 
 The folder is the owner's, not brainkit's: files stay where they were put,
 nothing is moved, and a file that is deleted later is still known (``brainkit
@@ -28,17 +27,18 @@ import json
 import os
 import subprocess
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from brainkit import bronze, trust
-from brainkit.brain import SENSITIVITIES, _preflight
+from brainkit import bronze, privacy, questions, trust
+from brainkit.brain import LABELS, _preflight, sensitivity_rank
 from brainkit.links import _NEVER, _PRUNED
 from brainkit.workspace import STATE_DIRNAME, Workspace, glob_pattern, write_ignore
 
 DIRNAME = "drop"
 CHANNEL = bronze.DROP_CHANNEL
+WATCH = "watch"
 DESCRIPTION_SUFFIX = bronze._DESCRIPTION_SUFFIX
 # A file still being copied changes under the reader: wait until it is quiet.
 SETTLE_SECONDS = 60
@@ -51,8 +51,9 @@ _README = (
     "Put files here and they are in this project's brain within minutes.\n\n"
     "They stay here; deleting one later does not remove what the brain learned.\n"
     "A researchkit run folder (it holds result.json) is ingested as research.\n"
-    "Everything dropped is private until you relabel it; a file put in a\n"
-    "folder named public, client, internal or restricted gets that label.\n"
+    "What you drop is public unless something marks it private. Put a file in\n"
+    "a folder named private, and it is private; when a file looks private by\n"
+    "what it says, your agent asks you.\n"
 )
 
 
@@ -92,21 +93,60 @@ def ensure(ws: Workspace) -> bool:
     return True
 
 
-def sensitivity(ws: Workspace, relative: str = "") -> str:
-    """The label of a dropped file: the one it already has in the brain (the
-    owner may have relabelled it, and an edit must not undo that), else its
-    top-level folder's name when that is a label, else the workspace's label
-    for new material."""
-    if relative:
-        held = bronze._revisions(
-            ws.raw / CHANNEL / bronze.item_key(item_id(ws, relative))
-        )
-        if held:
-            return held[-1].sensitivity
+def decide(
+    ws: Workspace,
+    relative: str = "",
+    path: Path | None = None,
+    text: str = "",
+    digest: str = "",
+) -> privacy.Decision:
+    """How private a dropped file is. The same file as the brain holds: as it
+    is there (the owner may have relabelled it). A new one, or one whose text
+    changed (``digest`` is of what it says now): private when its top-level
+    folder says so (``drop/private/``), else as :func:`brainkit.privacy.decide`
+    finds (public, unless something marks it private); and never less private
+    than the item already is."""
+    held = (
+        bronze._revisions(ws.raw / CHANNEL / bronze.item_key(item_id(ws, relative)))
+        if relative
+        else []
+    )
+    return _judged(
+        held,
+        digest,
+        lambda: _in_folder(ws, relative, path, text),
+    )
+
+
+def _in_folder(
+    ws: Workspace, relative: str, path: Path | None, text: str
+) -> privacy.Decision:
     top = relative.split("/", 1)[0] if "/" in relative else ""
-    if top in SENSITIVITIES:
-        return top
-    return ws.text("intake", "sensitivity") or SENSITIVITIES[-1]
+    if top in LABELS and privacy.is_private(top):
+        # (Only a private folder labels: what is in `drop/public/` is judged
+        # like everything else.)
+        return privacy.Decision(top, f"it is in drop/{top}/")
+    return privacy.decide(ws, channel=CHANNEL, path=path, name=relative, text=text)
+
+
+def _judged(
+    held: Sequence[bronze.Envelope],
+    digest: str,
+    fresh: Callable[[], privacy.Decision],
+) -> privacy.Decision:
+    """The item's own label while it says what it said; else a fresh decision,
+    kept at least as private as the item is."""
+    if held and (not digest or held[-1].sha256 == digest):
+        return privacy.Decision(held[-1].sensitivity, "it is so in the brain")
+    found = fresh()
+    if held and sensitivity_rank(held[-1].sensitivity) > sensitivity_rank(found.level):
+        return privacy.Decision(held[-1].sensitivity, "it is so in the brain")
+    return found
+
+
+def sensitivity(ws: Workspace, relative: str = "") -> str:
+    """The label a dropped file gets, going by where it is alone."""
+    return decide(ws, relative).level
 
 
 def item_id(ws: Workspace, relative: str) -> str:
@@ -126,9 +166,55 @@ def _readable(path: Path, data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def _state(ws: Workspace) -> dict[str, list[object]]:
+@dataclass(frozen=True)
+class Watched:
+    """A folder somewhere else on this machine that the brain watches like its
+    drop folder (a synced Drive or Dropbox folder, a project's docs)::
+
+        [watch.acme - drive]  # in this machine's .brainkit/local.toml
+        path = "~/Library/CloudStorage/GoogleDrive-…/My Drive/Acme"
+        privacy = "private"  # asked once, when the folder is added
+        use = "decisions and dates; no names, no quotes"
+
+    Its files become records under the channel ``<name>``, named by their path
+    in the folder. ``privacy`` and ``use`` hold for everything that comes from
+    it; until the owner has said, everything from it is private."""
+
+    name: str
+    root: Path | None  # None: it has no path on this machine
+    rule: Mapping[str, object]
+
+    @property
+    def asked(self) -> bool:
+        return bool(privacy.source_rule(self.rule)[0])
+
+
+def holds_brain(ws: Workspace, folder: Path) -> bool:
+    """Whether ``folder`` holds the workspace, or lies in it: watched, it
+    would take the brain's own files in as new ones."""
+    here, there = ws.root.resolve(), folder.resolve()
+    return here == there or here.is_relative_to(there) or there.is_relative_to(here)
+
+
+def watched(ws: Workspace) -> list[Watched]:
+    """The folders this machine watches for ``ws``."""
+    found: list[Watched] = []
+    for name, entry in ws.table(WATCH).items():
+        if not isinstance(entry, Mapping):
+            continue
+        where = entry.get("path")
+        folder = ws.place(where) if isinstance(where, str) and where else None
+        found.append(Watched(name, folder, entry))
+    return found
+
+
+def _state_path(ws: Workspace, source: Watched | None) -> Path:
+    return ws.local / (f"watch-{source.name}.json" if source else _STATE)
+
+
+def _state(ws: Workspace, source: Watched | None = None) -> dict[str, list[object]]:
     try:
-        data = json.loads((ws.local / _STATE).read_text(encoding="utf-8"))
+        data = json.loads(_state_path(ws, source).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):
@@ -136,8 +222,10 @@ def _state(ws: Workspace) -> dict[str, list[object]]:
     return {str(k): v for k, v in data.items() if isinstance(v, list)}
 
 
-def _save(ws: Workspace, state: Mapping[str, list[object]]) -> None:
-    path = ws.local / _STATE
+def _save(
+    ws: Workspace, state: Mapping[str, list[object]], source: Watched | None = None
+) -> None:
+    path = _state_path(ws, source)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     tmp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
@@ -207,9 +295,15 @@ def files(root: Path) -> list[Path]:
 
 
 def _take_file(
-    ws: Workspace, root: Path, path: Path, state: dict[str, list[object]], now: float
+    ws: Workspace,
+    root: Path,
+    path: Path,
+    state: dict[str, list[object]],
+    now: float,
+    source: Watched | None = None,
 ) -> tuple[str, str]:
-    """Capture one file; returns (what happened, a sentence about it)."""
+    """Capture one file; returns (what happened, a sentence about it).
+    ``source`` is the watched folder it is in (None: the drop folder)."""
     relative = path.relative_to(root).as_posix()
     stat = path.stat()
     seen = state.get(relative)
@@ -229,23 +323,60 @@ def _take_file(
     data = path.read_bytes()
     if not path.suffix and b"\0" in data[:8192]:
         return "skipped", f"{relative}: a binary file with no type in its name"
-    if "secret" in trust.labels(_readable(path, data)):
+    said = _readable(path, data)
+    if "secret" in trust.labels(said):
         return "skipped", f"{relative}: holds what looks like a credential"
+    channel = source.name if source else CHANNEL
+    ident = relative if source else item_id(ws, relative)
+    digest = hashlib.sha256(data).hexdigest()
+    if source is None:
+        found = decide(ws, relative, path, said, digest)
+    else:
+        rule = source.rule
+        found = _judged(
+            bronze._revisions(ws.raw / channel / bronze.item_key(ident)),
+            digest,
+            lambda: privacy.decide(
+                ws, channel=channel, path=path, name=relative, text=said, source=rule
+            ),
+        )
     when = dt.datetime.fromtimestamp(stat.st_mtime, dt.UTC).isoformat(
         timespec="seconds"
     )
     _envelope, created = bronze.capture(
         ws,
         data,
-        channel=CHANNEL,
-        external_id=item_id(ws, relative),
+        channel=channel,
+        external_id=ident,
         filename=path.name,
         occurred=when,
         title=relative,
-        sensitivity=sensitivity(ws, relative),
-        scope_reason=bronze.DROPPED,
+        sensitivity=found.level,
+        use=found.use,
+        scope_reason=bronze.WATCHED if source else bronze.DROPPED,
     )
-    state[relative] = [stat.st_size, stat.st_mtime_ns, hashlib.sha256(data).hexdigest()]
+    if created and found.level != privacy.PUBLIC and not found.guess:
+        # (A rule made it private: an older question about it, asked of what
+        # the file said then, must not open what it says now.)
+        questions.close_about(ws, "privacy", bronze.record_slug(channel, ident))
+    if found.guess and created:
+        # Nobody is there to ask: it waits for the next session, and the
+        # file is private until then.
+        slug = bronze.record_slug(channel, ident)
+        where = f"in the watched folder {source.name}" if source else "dropped"
+        questions.add(
+            ws,
+            kind="privacy",
+            subject=slug,
+            text=(
+                f"{relative!r}, {where}, looks private: "
+                f"{found.reason}. Keep it private? You can also say what may be "
+                f'used from it (brainkit label {slug} private --use "...").'
+            ),
+            default="private, with no use note: not quoted or reused without asking",
+            answers={"private": [], "public": ["label", slug, "public"]},
+        )
+    state[relative] = [stat.st_size, stat.st_mtime_ns, digest]
     return ("captured" if created else "same"), relative
 
 
@@ -259,21 +390,12 @@ def _take_pack(
         return "same", ""
     if now - _newest(pack) < PACK_SETTLE_SECONDS:
         return "waiting", relative
-    if relative.split("/", 1)[0] in SENSITIVITIES:
+    if relative.split("/", 1)[0] in LABELS:
         # A run's notes take the workspace's label for new material; a folder
         # cannot say otherwise, and must not seem to.
         return "skipped", (
             f"{relative}: put a research run directly in drop/ (it gets the "
             "workspace's label; relabel its notes afterwards)"
-        )
-    if not ws.text("intake", "sensitivity"):
-        # A dropped file is private whatever the profile says; a run's notes
-        # take the workspace's label, and with none they would be readable by
-        # every audience.
-        return "skipped", (
-            f"{relative}: this workspace has no label for new material. Set "
-            "[intake] sensitivity (or run `brainkit setup`), or ingest the run "
-            "yourself: brainkit ingest <folder>"
         )
     for found in pack.rglob("*"):
         inside = found.relative_to(pack).as_posix()
@@ -324,11 +446,9 @@ def scan(ws: Workspace, *, now: float | None = None) -> Report:
     state = _state(ws)
     before = json.dumps(state, sort_keys=True)
     files, packs = _walk(root, own=True)
-    for path, take in (
-        *((p, _take_file) for p in files),
-        *((p, _take_pack) for p in packs),
-    ):
+    for path, pack in (*((p, False) for p in files), *((p, True) for p in packs)):
         try:
+            take = _take_pack if pack else _take_file
             outcome, said = take(ws, root, path, state, moment)
         except (OSError, bronze.CaptureError) as e:
             outcome, said = "skipped", f"{path.name}: {e}"
@@ -343,6 +463,70 @@ def scan(ws: Workspace, *, now: float | None = None) -> Report:
     if json.dumps(state, sort_keys=True) != before:
         _save(ws, state)
     return report
+
+
+def ask_about(ws: Workspace, source: Watched) -> questions.Question | None:
+    """The one question a watched folder is asked about, once: is everything
+    from it private, and may anything be used from it? Until answered,
+    everything from it is private."""
+    if source.asked:
+        return None
+    return questions.add(
+        ws,
+        kind="source",
+        subject=source.name,
+        text=(
+            f"Is everything from the watched folder {source.name!r} "
+            f"({source.root or 'no path on this machine'}) private, and is there "
+            "anything that may be used from it? (To say what: brainkit watch set "
+            f'{source.name} private --use "...")'
+        ),
+        default="private, with no use note: not quoted or reused without asking",
+        answers={
+            "private": ["watch", "set", source.name, "private"],
+            "public": ["watch", "set", source.name, "public"],
+        },
+    )
+
+
+def scan_watched(
+    ws: Workspace, name: str = "", *, now: float | None = None
+) -> list[tuple[Watched, Report]]:
+    """Take what is new in every folder this machine watches (or in the one
+    called ``name``). A folder that is not there is reported, not an error:
+    a synced drive may be offline."""
+    moment = time.time() if now is None else now
+    done: list[tuple[Watched, Report]] = []
+    for source in watched(ws):
+        if name and source.name != name:
+            continue
+        report = Report()
+        done.append((source, report))
+        if source.root is None or not source.root.is_dir():
+            report.skipped.append(
+                f"{source.root or 'no path set'}: not a folder on this machine"
+            )
+            continue
+        if holds_brain(ws, source.root):
+            report.skipped.append(f"{source.root}: it holds this brain itself")
+            continue
+        ask_about(ws, source)
+        state = _state(ws, source)
+        before = json.dumps(state, sort_keys=True)
+        for path in _walk(source.root)[0]:
+            try:
+                outcome, said = _take_file(ws, source.root, path, state, moment, source)
+            except (OSError, bronze.CaptureError) as e:
+                outcome, said = "skipped", f"{path.name}: {e}"
+            if outcome == "captured":
+                report.captured.append(said)
+            elif outcome == "waiting":
+                report.waiting.append(said)
+            elif outcome == "skipped":
+                report.skipped.append(said)
+        if json.dumps(state, sort_keys=True) != before:
+            _save(ws, state, source)
+    return done
 
 
 def undescribed(ws: Workspace) -> list[str]:

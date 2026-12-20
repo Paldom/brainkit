@@ -6,13 +6,13 @@ every minute, and :func:`tick` decides what is due from the ``[jobs.*]`` tables
 of the profile:
 
     [jobs.sync]     every = "5m"    on = "all"       # fast lane
-    [jobs.dream]    at = "02:00"    on = "writer"    # slow lane: an agent
+    [jobs.pull]     at = "18:00"    on = "writer"    # slow lane: an agent
 
 **One tick.** Every job hangs off the same entry point, so there is one timer
 to install, and it is identical on every machine. What runs where and when is
 policy: it lives in the profile and travels with the workspace.
 
-**Two lanes.** An agent job (pull, compile, dream) can run for an hour; sync
+**Two lanes.** An agent job (pull, update) can run for an hour; sync
 and session capture must not queue behind it. A lane is a lock, not a thread:
 a tick takes ``.brainkit/locks/tick-<lane>.lock`` without waiting, runs that
 lane's due jobs one after another and lets go. A tick that finds a lane taken
@@ -27,7 +27,7 @@ units :func:`install` writes let that process outlive the tick that started
 it (``AbandonProcessGroup`` / ``KillMode=process``).
 
 **Skipped is not failed.** A job that could not do its work for a reason that
-is nobody's fault (the peer is offline, there is nothing new to compile)
+is nobody's fault (the peer is offline, there is nothing new to pull)
 reports "skipped". Only "failed" counts: each consecutive failure doubles an
 ``every`` job's interval, up to 16 times, and ``brainkit doctor`` complains
 about a job that keeps failing. A laptop that is merely offline keeps its
@@ -40,6 +40,7 @@ outcome and the next job runs. What happened is kept per job in
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import plistlib
@@ -50,15 +51,25 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from brainkit.workspace import ConfigError, Workspace, clock_minutes, duration_seconds
+from brainkit.workspace import (
+    PROFILE_FILENAME,
+    RETIRED_JOB_KINDS,
+    ConfigError,
+    Workspace,
+    clock_minutes,
+    duration_seconds,
+    load,
+    read_toml,
+    role_conflict,
+)
 
 STATE_FILENAME = "jobs.json"
 # Agent jobs: slow, so they get a lane of their own.
-SLOW_KINDS = frozenset({"pull", "compile", "dream", "research", "update", "refresh"})
+SLOW_KINDS = frozenset({"pull", "research", "update", "refresh"})
 LANES = ("fast", "slow")
 STATUSES = ("ok", "failed", "skipped")
 SYSTEMS = ("launchd", "systemd", "cron")
@@ -120,6 +131,8 @@ def _job(name: str, entry: object) -> Job | None:
     except ConfigError:
         return None
     kind = str(entry.get("run", name))
+    if kind in RETIRED_JOB_KINDS:
+        return None  # an older profile's job: this version has no such work
     return Job(
         name=name,
         kind=kind,
@@ -135,7 +148,8 @@ def configured(ws: Workspace) -> list[Job]:
 
     An entry ``ws.problems()`` rejects (no schedule, two schedules, a bad
     interval) is left out, not raised: the profile is synced, and a typo in it
-    must not stop the sync that would deliver the correction.
+    must not stop the sync that would deliver the correction. So is a job of
+    a kind this version no longer has (compile, dream).
     """
     jobs = (_job(name, entry) for name, entry in ws.table("jobs").items())
     return [job for job in jobs if job is not None]
@@ -334,18 +348,49 @@ def tick(
     """Run what is due on this machine in ``lanes``; one outcome per job run."""
     clock = _clock(now)
     fired = clock()
-    jobs = [job for job in configured(ws) if eligible(job, ws)]
     outcomes: list[Outcome] = []
     for lane in lanes:
         with _lock(_lane_lock(ws, lane)) as free:
             if not free:
                 continue
-            # Read under the lock: whoever held it may just have run these.
+            # Asked under the lock, of the profile as it is now: whoever held
+            # the lane may just have handed the writer role to another machine
+            # (a handover holds both lanes), and a job that runs "on the
+            # writer" must not start on what is a mirror by now.
             state = read_state(ws)
-            for job in jobs:
-                if job.lane == lane and due(job, state.get(job.name, {}), fired):
-                    outcomes.append(_run_job(ws, job, runners, clock))
+            for job in configured(ws):
+                if job.lane != lane or not due(job, state.get(job.name, {}), fired):
+                    continue
+                here = _current(ws)  # (again for each: the one before may run long)
+                if eligible(job, here):
+                    outcomes.append(_run_job(here, job, runners, clock))
     return outcomes
+
+
+def _current(ws: Workspace) -> Workspace:
+    """``ws`` with who writes it read again from its profile (everything else
+    as the caller loaded it)."""
+    profile = ws.root / PROFILE_FILENAME
+    if not profile.is_file():
+        return ws  # (a workspace built in memory: nothing on file to ask)
+    # (All of it, when it can be read: a sync just before may have brought
+    # the owner's newer rules, a private term among them.)
+    with contextlib.suppress(ConfigError):
+        ws = load(ws.root)
+    try:
+        table = read_toml(profile).get("sync")
+        readable = True
+    except ConfigError:
+        table, readable = None, False
+    lead: dict[str, object] = {
+        "writer": table.get("writer", "") if isinstance(table, Mapping) else "",
+        "term": table.get("term", 0) if isinstance(table, Mapping) else 0,
+    }
+    if not readable or role_conflict(ws.root):
+        # A profile that cannot be read, or a role this machine may not use
+        # for now: nothing that is the writer's runs here.
+        lead["writer"] = "(nobody)"
+    return replace(ws, config={**ws.config, "sync": {**ws.table("sync"), **lead}})
 
 
 def run_one(ws: Workspace, name: str, runners: Mapping[str, Runner]) -> Outcome:
@@ -354,9 +399,16 @@ def run_one(ws: Workspace, name: str, runners: Mapping[str, Runner]) -> Outcome:
     machine its ``on`` names, and only when its lane is free."""
     jobs = {job.name: job for job in configured(ws)}
     if name not in jobs:
+        kind = ws.table("jobs", name).get("run", name)
+        if kind in RETIRED_JOB_KINDS:
+            raise ConfigError(
+                f"job {name!r}: {kind} jobs were removed in this version of "
+                "brainkit; nothing was run"
+            )
         known = ", ".join(jobs) or "none"
         raise ConfigError(f"unknown job {name!r} (configured: {known})")
     job = jobs[name]
+    ws = _current(ws)
     if not _here(job, ws):
         where = f"the writer ({ws.writer})" if job.on == "writer" else job.on
         return Outcome(name, "skipped", f"runs on {where}; this is {ws.machine}")

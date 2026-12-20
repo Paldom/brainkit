@@ -240,45 +240,47 @@ def test_layers_local_over_profile_over_machine_over_builtin(
     _machine(
         config_dir,
         '[agent]\ncommand = ["codex", "exec"]\n'
-        "[defaults.dream]\nmax_changes = 5\nmin_hours = 48\n",
+        "[defaults.research]\nmax_runs = 5\ndays = 30\n",
     )
     profile = ws.root / "brainkit.toml"
     profile.write_text(
-        profile.read_text(encoding="utf-8") + "\n[dream]\nmin_hours = 12\n",
+        profile.read_text(encoding="utf-8") + "\n[research]\ndays = 14\n",
         encoding="utf-8",
     )
     (ws.local / "local.toml").write_text(
-        '[dream]\nreview = "manual"\n[repos.api]\npath = "~/git/api"\n'
+        '[research]\nmode = "deep"\n[repos.api]\npath = "~/git/api"\n'
         '[repos.docs]\nurl = "x"\n',
         encoding="utf-8",
     )
     ws = wsp.load(ws.root)
-    assert ws.text("dream", "review") == "manual"  # local
-    assert ws.number("dream", "min_hours") == 12  # profile over machine
-    assert ws.number("dream", "max_changes") == 5  # machine defaults
-    assert ws.number("dream", "min_new_records") == 20  # built-in
+    assert ws.text("research", "mode") == "deep"  # local
+    assert ws.number("research", "days") == 14  # profile over machine
+    assert ws.number("research", "max_runs") == 5  # machine defaults
+    assert ws.number("research", "timeout_minutes") == 90  # built-in
     assert ws.strings("agent", "command") == ["codex", "exec"]  # machine fact
-    assert wsp.origin(ws, "dream", "review") == "local"
-    assert wsp.origin(ws, "dream", "min_hours") == "profile"
-    assert wsp.origin(ws, "dream", "max_changes") == "machine"
-    assert wsp.origin(ws, "dream", "min_new_records") == "built-in"
-    assert wsp.origin(ws, "dream", "no_such_key") == "unset"
+    assert wsp.origin(ws, "research", "mode") == "local"
+    assert wsp.origin(ws, "research", "days") == "profile"
+    assert wsp.origin(ws, "research", "max_runs") == "machine"
+    assert wsp.origin(ws, "research", "timeout_minutes") == "built-in"
+    assert wsp.origin(ws, "research", "no_such_key") == "unset"
     assert ws.repos() == {"api": Path("~/git/api").expanduser()}
 
 
 def test_typed_accessors_tolerate_wrong_types(config_dir: Path, tmp_path: Path) -> None:
     ws, _ = wsp.init(tmp_path / "ws")
     (ws.local / "local.toml").write_text(
-        'sync = "not a table"\n[dream]\nmin_hours = true\nreview = 3\n'
+        'sync = "not a table"\n[research]\ndays = true\nmode = 3\n'
         '[agent]\ncommand = "claude"\n[sessions]\ncapture = "yes"\n',
         encoding="utf-8",
     )
     ws = wsp.load(ws.root)
-    assert ws.table("sync") == {}
+    # Who writes is the shared profile's to say: a machine's own file cannot
+    # change it, not even by being wrong.
+    assert ws.table("sync") == {"writer": "testbox", "term": 0, "handover": ""}
     assert ws.table("nope", "deeper") == {}
-    assert ws.text("sync", "writer") == ""
-    assert ws.number("dream", "min_hours") == 0
-    assert ws.text("dream", "review") == ""
+    assert ws.text("sync", "peer") == ""
+    assert ws.number("research", "days") == 0
+    assert ws.text("research", "mode") == ""
     assert ws.strings("agent", "command") == []
     assert ws.flag("sessions", "capture") is False
     assert ws.writer == "testbox"
@@ -302,8 +304,6 @@ def test_problems_name_every_bad_setting(config_dir: Path, tmp_path: Path) -> No
     (ws.local / "local.toml").write_text(
         '[workspace]\nbundle = "../elsewhere"\n'
         '[git]\nmode = "push"\nauto_commit = "always"\n'
-        '[dream]\nreview = "never"\n'
-        '[compile]\nreview = "sometimes"\n'
         "[agent]\ncommand = []\n"
         '[jobs]\nbroken = "x"\n'
         '[jobs.both]\nrun = "sync"\nevery = "5m"\nat = "10:00"\n'
@@ -319,8 +319,6 @@ def test_problems_name_every_bad_setting(config_dir: Path, tmp_path: Path) -> No
     for expected in (
         "[git] mode = 'push'",
         "[git] auto_commit",
-        "[dream] review",
-        "[compile] review",
         "[agent] command",
         "[workspace] bundle = '../elsewhere'",
         "[jobs.broken]: expected a table",
@@ -427,7 +425,7 @@ def test_a_higher_layer_replaces_a_jobs_schedule(
         encoding="utf-8",
     )
     (ws.local / "local.toml").write_text(
-        '[jobs.pull]\non = "laptop"\n[jobs.dream]\nenabled = true\njobs = 1\n',
+        '[jobs.pull]\non = "laptop"\n[jobs.research]\nenabled = true\njobs = 1\n',
         encoding="utf-8",
     )
     ws = wsp.load(ws.root)
@@ -438,7 +436,7 @@ def test_a_higher_layer_replaces_a_jobs_schedule(
         "enabled": True,
     }
     assert ws.table("jobs", "sync") == {"run": "sync", "at": "07:30", "on": "all"}
-    assert ws.table("jobs", "dream")["at"] == "02:00"  # no layer rescheduled it
+    assert ws.table("jobs", "research")["at"] == "05:00"  # no layer rescheduled it
     # A layer that names both is the owner's mistake, and is reported as one.
     assert any("[jobs.custom]: set exactly one" in p for p in ws.problems())
     assert wsp.BUILTINS["jobs"]["pull"] == {  # type: ignore[index]
@@ -523,18 +521,24 @@ def test_problems_in_targets_research_and_the_round(tmp_path: Path) -> None:
     assert wsp.load(ws.root).problems() == []
 
 
-def test_the_round_mode_decides_review_unless_the_owner_did(tmp_path: Path) -> None:
+def test_a_profile_from_before_the_jobs_were_retired_still_loads(
+    config_dir: Path, tmp_path: Path
+) -> None:
     ws, _ = wsp.init(tmp_path / "ws")
-    assert ws.review("compile") == "manual" and ws.review("dream") == "manual"
-    local = ws.local / "local.toml"
-    local.write_text('[refresh]\nmode = "apply"\n', encoding="utf-8")
-    ws = wsp.load(ws.root)
-    assert ws.review("compile") == "auto" and ws.review("dream") == "auto"
-    local.write_text(
-        '[refresh]\nmode = "apply"\n[compile]\nreview = "manual"\n', encoding="utf-8"
+    profile = ws.root / "brainkit.toml"
+    profile.write_text(
+        profile.read_text(encoding="utf-8")
+        + '\n[compile]\nreview = "auto"\nmax_changes = 30\n'
+        + '[dream]\nreview = "manual"\nmin_hours = 12\n'
+        + "[sessions]\ncompile = true\n"
+        + '[refresh]\nsteps = ["pull", "normalize", "compile", "research", "update"]\n'
+        + "[jobs.compile]\nenabled = true\n"
+        + '[jobs.dream]\nenabled = true\nat = "02:00"\n'
+        + '[jobs.nightly]\nrun = "dream"\nevery = "1h"\n',
+        encoding="utf-8",
     )
-    ws = wsp.load(ws.root)
-    assert ws.review("compile") == "manual" and ws.review("dream") == "auto"
+    assert wsp.load(ws.root).problems() == []
+    assert wsp.init(ws.root)[1] == []  # init refuses a profile with problems
 
 
 def test_problems_in_links(tmp_path: Path) -> None:

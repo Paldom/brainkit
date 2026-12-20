@@ -11,6 +11,13 @@ from brainkit import workspace as wsp
 from brainkit.brain import set_read_ceiling
 from brainkit.workspace import Workspace
 
+# Run from a Git hook (pre-push), the tests inherit GIT_DIR, GIT_INDEX_FILE and
+# the like, which point every `git` a test starts at the repository being
+# pushed instead of the one the test made. Nothing here may touch that one.
+for _name in [n for n in os.environ if n.startswith("GIT_")]:
+    if _name not in ("GIT_ASKPASS", "GIT_EDITOR", "GIT_TERMINAL_PROMPT"):
+        del os.environ[_name]
+
 settings.register_profile("ci", max_examples=1000)
 settings.register_profile("dev", max_examples=25)
 
@@ -36,6 +43,8 @@ def _isolated_machine(
         "BRAINKIT_CONFIG_DIR", str(tmp_path_factory.mktemp("brainkit-config"))
     )
     monkeypatch.setenv("BRAINKIT_MACHINE", "testbox")
+    # (Nor the developer's own Codex sessions.)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path_factory.mktemp("codex-home")))
     monkeypatch.delenv("BRAINKIT_WORKSPACE", raising=False)
     # (An agent harness running the tests names its own project here.)
     monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)

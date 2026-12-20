@@ -481,20 +481,3 @@ class TestLinksAndChecks:
         assert out.startswith("report: 1 quotation(s) accepted as read\n")
         assert out.endswith("may not see\n")
         assert _run(capsys, "targets", "report", "--check")[0] == 0
-
-    def test_a_mirror_asks_the_writer_to_tombstone(
-        self,
-        ws: Workspace,
-        capsys: pytest.CaptureFixture[str],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        monkeypatch.setenv("BRAINKIT_MACHINE", "laptop")
-        code, out, _ = _run(capsys, "tombstone", "meeting", "kickoff")
-        assert code == 0
-        assert out == "queued for testbox: meeting:kickoff (brainkit sync sends it)\n"
-        laptop = wsp.load(ws.root)
-        assert len(list(laptop.inbox.glob("tomb-*"))) == 1
-        monkeypatch.setenv("BRAINKIT_MACHINE", "testbox")
-        assert _run(capsys, "normalize")[0] == 0
-        hidden = bronze.record_slug("meeting", "kickoff")
-        assert hidden not in _run(capsys, "search", "ledger")[1]

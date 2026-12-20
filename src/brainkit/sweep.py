@@ -228,10 +228,14 @@ def _fold(text: str) -> str:
 
 def _words(sweep_id: str, number: int) -> list[str]:
     seed = hashlib.sha256(f"{sweep_id}\0{number}".encode()).digest()
-    return [
-        f"{_WORDS[seed[2 * k] % len(_WORDS)]}-{seed[2 * k + 1] % 90 + 10}"
-        for k in range(_CHECKS)
-    ]
+    found: list[str] = []
+    # (No two alike: the count a reader is told is the count there is. The
+    # digest has sixteen pairs, of 2,880 different words.)
+    for k in range(len(seed) // 2):
+        word = f"{_WORDS[seed[2 * k] % len(_WORDS)]}-{seed[2 * k + 1] % 90 + 10}"
+        if word not in found:
+            found.append(word)
+    return found[:_CHECKS]
 
 
 def _store(local: Path) -> Path:

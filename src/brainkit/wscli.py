@@ -1551,7 +1551,8 @@ def _capture(args: argparse.Namespace, ws: Workspace) -> int:
             said=said,
             channel=args.channel,
             path=where,
-            name=f"{args.title} {name}",
+            # (Everything a reader of the note is shown: its id and link too.)
+            name=f"{args.title} {name} {args.id or ''} {args.link or ''}",
             text=said_there,
         )
         envelope, created = bronze.capture(

@@ -2609,12 +2609,9 @@ def _ingest_note_files(
                     body,
                 )
                 or privacy.under_private_path(owner, path)
-                # (Or marks itself so, "confidential", and is no page from
-                # the web, where those words are part of what a page says.)
-                or (
-                    not str(meta.get("url") or "").startswith(("http://", "https://"))
-                    and privacy.marker(f"{meta.get('title') or ''}\n{body}")
-                )
+                # (Or marks itself so: "confidential". Also with an address:
+                # a page someone hands over is theirs, wherever it is kept.)
+                or privacy.marker(f"{meta.get('title') or ''}\n{body}")
             ) and not privacy.is_private(str(meta.get("sensitivity") or "")):
                 meta["sensitivity"] = privacy.brain_default(owner) or privacy.PRIVATE
         if not body:

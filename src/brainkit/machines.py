@@ -817,6 +817,10 @@ def step_aside(
             f"{said}. Not synced with {to} yet ({problem}); what only this "
             "machine holds is sent after the first sync that works"
         )
+    # (What this machine saved beside the notes, the top of the map and the
+    # gold in it, is of the notes it had as the writer.)
+    with contextlib.suppress(OSError, ValueError):
+        refresh_projections(ws.bundle)
     return f"{said}. {finish_stepping_aside(sync.fresh(ws))}"
 
 

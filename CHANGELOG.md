@@ -8,6 +8,19 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- **The four check words of a sweep batch are always four different words.** Two
+  could come out the same (about one batch in five hundred), and the batch then
+  asked for three.
+- **A private term in the id or the link of a capture counts**, like one in its
+  title or text.
+- **An imported page that marks itself "confidential" is private also when it
+  carries an address.** Only what a research run fetched is read as a page of
+  the web, where those words are part of what the page says.
+- **A machine that steps aside for a new writer rebuilds what it saved beside
+  the notes** (the top of the map and the gold in it) after its first pull.
+
 ## [0.8.0] - 2026-12-20
 
 No model writes pages inside brainkit any more. A brain is the originals

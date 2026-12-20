@@ -2090,3 +2090,37 @@ def test_opening_research_leaves_a_forgotten_source_and_a_private_folders_run(
     assert 'sensitivity: "private"' in report.topic_note.read_text("utf-8")
     curate.open_research(ws, dry_run=False)
     assert 'sensitivity: "private"' in report.topic_note.read_text("utf-8")
+
+
+# --- after 0.8.0 (the review of the released code) ----------------------------------
+
+
+def test_the_check_words_of_a_batch_are_four_different_words() -> None:
+    from brainkit import sweep
+
+    for n in range(3000):
+        assert len(set(sweep._words(f"s-{n}", 1))) == 4
+
+
+def test_a_term_in_the_id_or_the_link_of_a_capture_is_a_term(
+    ws: Workspace, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with (ws.root / "brainkit.toml").open("a", encoding="utf-8") as handle:
+        handle.write('\n[privacy]\nterms = ["Heron"]\n')
+    page = str(put(tmp_path, "pricing.md", "The renewal figures.\n"))
+    cli(capsys, ws, "capture", page, "--id", "Heron")
+    cli(capsys, ws, "capture", page, "--id", "p2", "--link", "https://x.test/Heron")
+    assert all(privacy.is_private(i.latest.sensitivity) for i in bronze.items(ws))
+
+
+def test_a_memo_with_an_address_that_marks_itself_private_is_private(
+    ws: Workspace, tmp_path: Path
+) -> None:
+    memo = put(
+        tmp_path,
+        "offer.md",
+        '---\ntitle: "Offer"\nurl: "https://intranet.test/offer"\n---\n\n'
+        "STRICTLY CONFIDENTIAL. The bid.\n",
+    )
+    (filed,) = ingest_notes(memo, ws.bundle).written
+    assert privacy.is_private(parse_note(filed.read_text("utf-8")).meta["sensitivity"])

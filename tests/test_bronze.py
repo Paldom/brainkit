@@ -334,13 +334,41 @@ class TestInbox:
         assert any(n.endswith("bad.txt.envelope.json") for n in names)
         same = {"channel": "slack", "sensitivity": "restricted"}
         assert bronze.capture_batch(ws, job, forced=same).unchanged == 1
-        # the same bytes under another label are news: the item is relabelled
-        relabelled = bronze.capture_batch(
+        # Seen again under a weaker label, the item keeps the one it has: only
+        # the owner's own relabel makes it less private.
+        weaker = bronze.capture_batch(
             ws, job, forced={"channel": "slack", "sensitivity": "client"}
         )
-        assert [e.sensitivity for e in relabelled.captured] == ["client"]
+        assert (weaker.captured, weaker.unchanged) == ([], 1)
         (item,) = bronze.items(ws)
-        assert item.latest.sensitivity == "client" and len(item.revisions) == 2
+        assert item.latest.sensitivity == "restricted" and len(item.revisions) == 1
+
+    def test_seen_again_under_a_stricter_label_the_item_is_relabelled(
+        self, ws: Workspace
+    ) -> None:
+        def seen(level: str, **more: Any) -> tuple[str, bool]:
+            envelope, created = bronze.capture(
+                ws,
+                b"The same bytes.",
+                channel="slack",
+                external_id="C1/17.0001",
+                filename="t.md",
+                sensitivity=level,
+                **more,
+            )
+            return envelope.sensitivity, created
+
+        assert seen("client") == ("client", True)
+        assert seen("restricted") == ("restricted", True)  # news: it went up
+        assert seen("public") == ("restricted", False)  # not news: it stays
+        # The owner's relabel is the one thing that brings it down.
+        assert seen("public", relabel=True) == ("public", True)
+        (item,) = bronze.items(ws)
+        assert [e.sensitivity for e in item.revisions] == [
+            "client",
+            "restricted",
+            "public",
+        ]
 
     def test_publish_batch_is_idempotent_and_carries_forced_fields(
         self, mirror: Workspace, tmp_path: Path
@@ -402,7 +430,8 @@ class TestNormalize:
         )
         assert (ws.root / note.meta["raw"]).is_file()
         assert "We chose Postgres" in note.body
-        assert (ws.bundle / "notes" / "records" / "index.md").is_file()
+        assert "`notes/records/` — 1 notes" in (ws.bundle / "index.md").read_text()
+        assert not (ws.bundle / "notes" / "records" / "index.md").exists()
 
         again = bronze.normalize(ws)
         assert again.written == [] and again.unchanged == 1 and not again.changed
@@ -683,7 +712,9 @@ class TestPacks:
         laptop = _as(monkeypatch, ws, "laptop")
         queued, ingested = bronze.submit_pack(laptop, pack)
         assert not ingested
-        assert queued == laptop.inbox / f"pack-{pack.name}"
+        # (Named by its content too: another run called the same is another batch.)
+        assert queued.parent == laptop.inbox
+        assert queued.name.startswith(f"pack-{pack.name}-")
         assert bronze.submit_pack(laptop, pack) == (queued, False)
 
         writer = _as(monkeypatch, ws, "testbox")
@@ -704,7 +735,8 @@ class TestPacks:
         assert report.queued
         assert report.topic == "ai agents"
         assert report.source_notes == []
-        assert report.topic_note == laptop.inbox / f"pack-{pack.name}"
+        assert report.topic_note.parent == laptop.inbox
+        assert report.topic_note.name.startswith(f"pack-{pack.name}-")
         assert not (laptop.bundle / "notes" / "topics").exists()
 
     def test_ingest_on_the_writer_keeps_the_pack_as_bronze(
@@ -759,6 +791,9 @@ def test_a_record_without_an_identity_is_not_admitted(tmp_path: Path) -> None:
     note.write_text(
         '---\ntitle: "R"\ntype: "record"\nsource: "slack:x"\n---\n\nBody.\n', "utf-8"
     )
-    report = ingest_notes(note, tmp_path / "brain")
+    # (Only the filing of an original writes a record: `owner_fields`.)
+    report = ingest_notes(note, tmp_path / "brain", owner_fields=True)
     assert report.written == []
     assert "a record needs `source` and `external_id`" in report.skipped[0]
+    plain = ingest_notes(note, tmp_path / "brain")
+    assert plain.written == [] and "not imported" in plain.skipped[0]

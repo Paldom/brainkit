@@ -1,0 +1,10 @@
+{"id": "own-001", "query": "we decided the brain searches with BM25 only", "relevant": ["own-retrieval"], "stratum": "owner", "family": "owner/dev/own-retrieval", "split": "dev"}
+{"id": "own-003", "query": "studio desktop writes the brain laptop mirrors", "relevant": ["own-writer"], "stratum": "owner", "family": "owner/dev/own-writer", "split": "dev"}
+{"id": "own-005", "query": "commit message never names an assistant or a tool", "relevant": ["own-commit-rule"], "stratum": "owner", "family": "owner/dev/own-commit-rule", "split": "dev"}
+{"id": "own-007", "query": "client name never written into a public repository", "relevant": ["own-private-clients"], "stratum": "owner", "family": "owner/dev/own-private-clients", "split": "dev"}
+{"id": "own-009", "query": "three different vendors top models review every plan", "relevant": ["own-review"], "stratum": "owner", "family": "owner/dev/own-review", "split": "dev"}
+{"id": "own-011", "query": "research budget four deep runs a week", "relevant": ["own-budget"], "stratum": "owner", "family": "owner/heldout/own-budget", "split": "heldout"}
+{"id": "own-013", "query": "keep notes as plain markdown files in Git", "relevant": ["own-format"], "stratum": "owner", "family": "owner/heldout/own-format", "split": "heldout"}
+{"id": "own-015", "query": "forgetting hides a note at once deletes after the owner confirms", "relevant": ["own-forget"], "stratum": "owner", "family": "owner/heldout/own-forget", "split": "heldout"}
+{"id": "own-017", "query": "agent session transcripts are private by default", "relevant": ["own-sessions"], "stratum": "owner", "family": "owner/heldout/own-sessions", "split": "heldout"}
+{"id": "own-019", "query": "user-facing text is always plain English", "relevant": ["own-languages"], "stratum": "owner", "family": "owner/heldout/own-languages", "split": "heldout"}

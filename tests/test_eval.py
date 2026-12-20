@@ -169,6 +169,12 @@ def test_load_cases_rejects_bad_lines(tmp_path: Path) -> None:
         load_cases(bad)
 
 
+def test_load_cases_skips_blank_lines(tmp_path: Path) -> None:
+    cases = tmp_path / "cases.jsonl"
+    cases.write_text('\n{"id": "1", "query": "q"}\n\n')
+    assert [case.id for case in load_cases(cases)] == ["1"]
+
+
 def test_eval_cli(brain: Path, capsys: pytest.CaptureFixture[str]) -> None:
     cases = str(EVAL / "cases_generated.jsonl")
     assert main(["--brain", str(brain), "eval", cases, "--compare", "grep"]) == 0
@@ -209,3 +215,55 @@ def test_single_evidence_note_is_inconclusive() -> None:
     cand = Report("c", [_result(("a",), ("a",), case_id=str(i)) for i in range(5)])
     base = Report("b", [_result(("a",), ("x",), case_id=str(i)) for i in range(5)])
     assert compare(cand, base).verdict == "inconclusive"
+
+
+# --- the owner's own words -------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def owner_brain(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return build_brain(tmp_path_factory.mktemp("eval-owner"), owner=True)
+
+
+def test_what_the_owner_kept_is_found_in_its_own_words(
+    owner_brain: Path, brain: Path
+) -> None:
+    """Ten records (meetings, kept statements, two of them gold) among the
+    research corpus: asked for in their own words, each comes first. Measured
+    before the tiers took how well a note matches into account: 0.7 recall,
+    because a rule that shared one word with the question came first."""
+    cases = load_cases(EVAL / "owner_cases.jsonl")
+    assert len(cases) == 10 and {c.split for c in cases} == {"dev", "heldout"}
+    summary = evaluate(owner_brain, cases, "brainkit").summary()["all"]
+    assert summary["recall"] == 1.0 and summary["mrr"] == 1.0
+    # With them in the brain, the questions the other floors are pinned on
+    # are answered as well as without: nothing of the owner's crowds out an
+    # answer.
+    rest = [c for c in load_all_cases(EVAL) if c.stratum in ("lexical", "title")]
+    with_owner = evaluate(owner_brain, rest, "brainkit").summary()["all"]
+    without = evaluate(brain, rest, "brainkit").summary()["all"]
+    assert with_owner["recall"] >= without["recall"]
+    assert with_owner["mrr"] >= without["mrr"] - 0.01
+
+
+def test_other_wording_needs_the_second_phrasing(owner_brain: Path) -> None:
+    """The known limit, measured: a question that shares no word with the note
+    finds nothing (search is lexical), and the same question with one more
+    phrasing, as agents are told to give, finds it first."""
+    from brainkit.brain import context
+
+    rows = [
+        json.loads(line)
+        for line in (EVAL / "owner_wording.jsonl").read_text("utf-8").splitlines()
+    ]
+    assert len(rows) == 10
+    alone = with_more = 0
+    for row in rows:
+        (wanted,) = row["relevant"]
+        hits, _ = context(owner_brain, row["query"], limit=5)
+        alone += wanted in [hit.slug for hit in hits]
+        hits, coverage = context(owner_brain, row["query"], limit=5, also=row["also"])
+        with_more += wanted in [hit.slug for hit in hits]
+        assert coverage.matched >= len(hits)
+    assert alone <= 4  # (measured: 4 of 10)
+    assert with_more == 10

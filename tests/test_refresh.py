@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from conftest import SECRET_TALK, configure, docs_target, fake_gh, git
 
-from brainkit import agentjob, bronze, refresh, targets
+from brainkit import agentjob, bronze, curate, refresh, targets
 from brainkit import workspace as wsp
 from brainkit.agentjob import JobError
 from brainkit.brain import ingest_notes
@@ -164,6 +164,21 @@ class TestPlanning:
         )
         with pytest.raises(JobError, match="is approved, not proposed"):
             refresh.apply(ws, plan_job.id, spawn=spawn_of(idle))
+
+    def test_a_plan_about_a_note_made_private_since_is_not_carried_out(
+        self, ws: Workspace
+    ) -> None:
+        (plan_job,) = refresh.update(ws, spawn=spawn_of(plans("Add the database.\n")))
+        kickoff = bronze.record_slug("meeting", "kickoff")
+        curate.label(ws, kickoff, "private")
+        calls: list[Call] = []
+        with pytest.raises(JobError, match="may no longer read") as refused:
+            refresh.apply(ws, plan_job.id, spawn=spawn_of(idle, calls=calls))
+        # No agent was handed the plan, and it cannot be approved later either.
+        # (Nor is the note named: the refusal may be read in a public output.)
+        assert kickoff not in str(refused.value) and not calls
+        assert agentjob.load(ws, plan_job.id).status == "superseded"
+        assert not (ws.root / "out" / "report.md").exists()
 
     def test_a_plan_whose_update_fails_keeps_waiting(self, ws: Workspace) -> None:
         (plan_job,) = refresh.update(ws, spawn=spawn_of(plans("Add the database.\n")))
@@ -508,14 +523,15 @@ class TestRound:
     def test_a_failing_step_does_not_stop_the_round(self, ws: Workspace) -> None:
         ws = configure(
             ws,
-            '[refresh]\nsteps = ["pull", "compile", "research", "update"]\n'
+            '[refresh]\nsteps = ["pull", "research", "update"]\n'
             '[sources.chat]\nkind = "slack"\nscope = "the project channel"\n',
         )
         done = refresh.refresh(ws, spawn=research_spawn([], code=1, output=""))
         assert done.failed
-        assert done.lines[0].startswith("pull: failed: pull needs [agent] args_pull")
-        assert done.lines[1].startswith("compile: failed: the agent exited with 1")
-        assert done.lines[2:] == [
+        assert done.lines[0].startswith(
+            "pull: failed: pull needs the exact read-only connector"
+        )
+        assert done.lines[1:] == [
             "research: nothing due",
             "update: no targets declared",
         ]
@@ -528,9 +544,23 @@ class TestRound:
             done.lines[0] == "pull: nothing: no [sources.*] configured in the profile"
         )
         assert done.lines[1] == "links: nothing to follow from this machine"
-        assert done.lines[3].startswith("compile: nothing: ")
+        assert done.lines[3] == "research: nothing due"
         text = done.brief.read_text("utf-8")
         assert "## Waiting for you\n\nNothing.\n" in text and "## Targets" not in text
+
+    def test_a_step_of_a_retired_job_is_skipped_silently(self, tmp_path: Path) -> None:
+        bare, _ = wsp.init(tmp_path / "bare", name="bare")
+        # As a profile written by an older brainkit lists them.
+        bare = configure(
+            bare, '[refresh]\nsteps = ["normalize", "compile", "dream", "update"]\n'
+        )
+        assert bare.problems() == []
+        done = refresh.refresh(bare, spawn=research_spawn([]))
+        assert not done.failed
+        assert [line.partition(":")[0] for line in done.lines] == [
+            "normalize",
+            "update",
+        ]
 
     def test_only_the_writer_runs_it(
         self, ws: Workspace, monkeypatch: pytest.MonkeyPatch
@@ -820,3 +850,20 @@ def test_an_unknown_step_fails_the_round_but_not_the_brief(ws: Workspace) -> Non
     done = refresh.refresh(ws, spawn=research_spawn([]))
     assert done.failed and done.lines[1] == "teleport: unknown step"
     assert done.brief.is_file()
+
+
+def test_what_a_retired_job_proposed_is_listed_and_never_acted_on(
+    ws: Workspace,
+) -> None:
+    job = ws.dreams / "20261201T000000Z-compile"
+    job.mkdir(parents=True)
+    status = {"kind": "compile", "status": "proposed", "message": "waiting for review"}
+    (job / "status.json").write_text(json.dumps(status), "utf-8")
+    assert [(run.id, run.status) for run in agentjob.runs(ws)] == [
+        (job.name, "proposed")
+    ]
+    for act in (refresh.apply, refresh.reject, refresh.undo):
+        with pytest.raises(JobError, match="compile and dream jobs were removed"):
+            act(ws, job.name)
+    assert agentjob.load(ws, job.name).status == "proposed"  # nothing was changed
+    assert job.name not in refresh.brief(ws)  # and it waits for nobody

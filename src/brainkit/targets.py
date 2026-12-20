@@ -50,8 +50,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from brainkit import sync, trust
-from brainkit.brain import _iter_notes, sensitivity_rank
+from brainkit import Note, subs, sync, trust, workspace
+from brainkit.brain import _iter_notes, hidden, sensitivity_rank
 from brainkit.workspace import Workspace, glob_pattern
 
 # argv, cwd, extra environment -> the finished process. An empty value in the
@@ -608,6 +608,11 @@ def _shingles(text: str) -> set[tuple[str, ...]]:
     }
 
 
+def _says(note: Note) -> str:
+    """Everything of a note that can be quoted: its title and description too."""
+    return f"{note.title}\n\n{note.meta.get('description', '')}\n\n{note.body}"
+
+
 def accepted(ws: Workspace, name: str) -> frozenset[tuple[str, ...]]:
     """The runs of words the owner has read and accepted for a target
     (``targets NAME --check --accept``): a line of code, a list of names from a
@@ -642,13 +647,43 @@ def leaks(
     mine = _shingles(added) - known
     if not mine:
         return []
+    found = subs.declared(ws)
+    if subs.has_any(ws):
+        # This check must not pass because a sub-brain could not be looked
+        # through. (One that is simply not on this machine is not looked
+        # through: what was never here cannot have been read here.)
+        workspace.load_registry()
+        if not found:  # it names sub-brains, and none could be read just now
+            raise TargetError("cannot read the sub-brains this brain names")
+        broken = [
+            f"{sub.name} ({sub.problem})"
+            for sub in found
+            if sub.ws is None and sub.problem != subs.ABSENT
+        ]
+        if broken:
+            raise TargetError(f"cannot check sub-brain {', '.join(broken)}")
+    # (The brain above too: an agent in this project reads it as well. A
+    # profile that cannot be read might be the one that names this brain: the
+    # check does not pass by not looking.)
+    try:
+        over = subs.above(ws, strict=True)
+    except workspace.ConfigError as e:
+        raise TargetError(str(e)) from e
+    found = [*found, *([over] if over is not None else [])]
     ceiling = sensitivity_rank(target.audience)
     return [
         path.stem
-        # A forgotten note is hidden from readers and still may not be quoted.
-        for path, note in _iter_notes(ws.bundle, with_forgotten=True)
-        if sensitivity_rank(note.meta.get("sensitivity")) > ceiling
-        and mine & _shingles(note.body)
+        # A forgotten note is hidden from readers and may not be quoted,
+        # whatever its label was.
+        # (The other brains' notes too: the owner's agent reads those as well.)
+        for bundle in (ws.bundle, *(sub.bundle for sub in found if sub.ws))
+        for gone in [hidden(bundle)]
+        for path, note in _iter_notes(bundle, with_forgotten=True)
+        if (
+            sensitivity_rank(note.meta.get("sensitivity")) > ceiling
+            or (note.meta.get("slug") or path.stem) in gone
+        )
+        and mine & _shingles(_says(note))
     ]
 
 
@@ -950,9 +985,16 @@ def _quoted(ws: Workspace, target: Target, run: Run) -> list[tuple[str, str, int
             starts.setdefault(shingle, []).append(start)
     ceiling = sensitivity_rank(target.audience)
     hits: dict[int, set[str]] = {}
-    for path, note in _iter_notes(ws.bundle, with_forgotten=True):
+    # (The same brains the check itself looks through: this one, the ones
+    # below it and the one above.)
+    bundles = [ws.bundle, *(o.bundle for o in subs.others(ws) if o.ws is not None)]
+    for path, note in (
+        found
+        for bundle in bundles
+        for found in _iter_notes(bundle, with_forgotten=True)
+    ):
         if sensitivity_rank(note.meta.get("sensitivity")) > ceiling:
-            for shingle in starts.keys() & _shingles(note.body):
+            for shingle in starts.keys() & _shingles(_says(note)):
                 for start in starts[shingle]:
                     hits.setdefault(start, set()).add(path.stem)
     places: list[tuple[str, str, int]] = []

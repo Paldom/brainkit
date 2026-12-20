@@ -23,9 +23,9 @@ arriving from mail, chat, drives and trackers. The owner asked for:
 - **Research.** Eight researchkit runs commissioned for this decision
   (2026-11-29): second brain, medallion architecture, ingestion, agent dreaming,
   agent memory, LLM wiki, and the knowledge-graph and ontology variants; plus
-  the earlier customer-wiki assessment
-  ([../customer-llm-wiki.md](../customer-llm-wiki.md)) and field practice from a
-  delivery team that runs LLM-maintained project wikis daily.
+  the earlier customer-wiki assessment (since removed from this repository) and
+  field practice from a delivery team that runs LLM-maintained project wikis
+  daily.
 - **A model council, two rounds.** Five models at their highest reasoning
   effort, each reading both repositories and the research: Claude Fable 5.2,
   Claude Opus 5.5, GPT-6.2 Astra, GLM-5.3 and Grok 4.7. (Gemini 4 Hydrogen was

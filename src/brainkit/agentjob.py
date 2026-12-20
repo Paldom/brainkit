@@ -1,4 +1,4 @@
-"""Agent jobs — pull, compile, dream: the agent proposes, brainkit decides.
+"""Agent jobs: the agent proposes, brainkit decides.
 
 brainkit makes no model calls. Work that needs judgment is done by an agent CLI
 the owner is logged into, launched here as a child process. Every job has the
@@ -6,68 +6,40 @@ same shape:
 
 1. **Plan** (deterministic). brainkit works out what there is to do and writes
    ``plan.json`` and ``prompt.md`` into a job folder.
-2. **Run.** The agent reads the brain and writes ONLY into its job folder: a
-   ``proposal/`` of complete notes (compile, dream) or a ``pull/`` of verbatim
-   payloads (pull). It never writes the brain, and a brainkit write command
-   run by a job agent refuses.
+2. **Run.** The agent reads the brain and writes ONLY into its job folder: for
+   a pull, a ``pull/`` of verbatim payloads. It never writes the brain, and a
+   brainkit write command run by a job agent refuses.
 3. **Guard.** The workspace is compared with what it was before the run. An
    agent that touched anything outside its folder fails the job, and what it
    touched is put back.
-4. **Check and apply.** A proposal is checked against the gate's own rules
-   plus the ones a job needs: only authored pages, nothing a person verified,
-   no forged review, compare-and-swap against the plan, no lost history, no
-   lost literals, no injected or secret-shaped text. With ``review = "auto"``
-   it is then applied through ``ingest-notes`` under one lock, with before
-   images, and rolled back if lint or the eval set got worse. With
-   ``review = "manual"`` (the default) it waits for ``brainkit proposals apply``.
+4. **Capture.** What a pull saved is captured like any other item, under the
+   source's own name and sensitivity, never ones the agent chose.
 
-The names follow the research on consolidation ("dreaming"): keep search over
-the original records beside the compiled pages, write a candidate instead of
-rewriting in place, and adopt a change only when it does not make answers
-worse. A dream that cannot be undone is not run.
-
-*Compile* integrates new records into the authored pages. *Dream* reorganizes
-those pages themselves and runs only when enough has changed. *Pull* asks an
-agent that has connectors to save what is new in a source, verbatim.
+*Pull* asks an agent that has connectors to save what is new in a source,
+verbatim. It is the one job planned here; a target update
+(:mod:`brainkit.refresh`) is built from the same parts.
 """
 
 from __future__ import annotations
 
 import contextlib
 import datetime as dt
-import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from brainkit import bronze, parse_note, trust
+from brainkit import bronze, privacy, questions, workspace
 from brainkit.brain import (
-    _HISTORY,
     WriterBusyError,
-    _atomic_write,
-    _by_slug,
-    _frontmatter,
-    _frontmatter_problem,
-    _human_verified,
     _iter_notes,
-    _rewrite_problem,
-    _safe_slug,
-    _typed_meta,
-    _unlink,
-    _writer_lock,
-    build_index,
     in_job_window,
-    ingest_notes,
     job_window,
-    lint,
     outside_job,
 )
-from brainkit.evaluate import evaluate, load_cases
 from brainkit.workspace import (
     EVAL_DIRNAME,
     LOCAL_DIRNAME,
@@ -78,41 +50,15 @@ from brainkit.workspace import (
     Workspace,
 )
 
-KINDS = ("pull", "compile", "dream")
-GOLD_NAMESPACE = "gold"
-# An origin written with ``--namespace``: "<namespace>:<relative path>". Only
-# these can be re-filed from anywhere; a note imported without a namespace is
-# tied to the folder it came from.
-_NAMESPACED = re.compile(r"^([^/@:\s]+):([^@]+\.md)$")
+KINDS = ("pull",)
+# The authored pages: what a guard keeps copies of, to put back.
 GOLD_TYPES = ("subject", "note")
 PLAN_FILE = "plan.json"
 PROMPT_FILE = "prompt.md"
 STATUS_FILE = "status.json"
 REPORT_FILE = "report.md"
-CHANGESET_FILE = "changeset.json"
-PROPOSAL_DIR = "proposal"
 PULL_DIR = "pull"
 
-# Frontmatter a job may never set: review belongs to people, identity and
-# bookkeeping to the gate.
-_FORBIDDEN_KEYS = ("verified", "origin", "generated", "derived_digests", "sensitivity")
-# A change that replaces or retires knowledge is never applied unreviewed.
-_REVIEW_KEYS = ("supersedes", "superseded_by")
-_DREAM_CHECKS = frozenset(
-    {
-        "similar-notes",
-        "stale-derivation",
-        "thin-derivation",
-        "ungrounded",
-        "links-to-superseded",
-        "gravity-well",
-        "unreachable",
-    }
-)
-# Warnings a job may not introduce on a note it changed.
-_BLOCKING_WARNINGS = frozenset({"ungrounded", "suspicious-content"})
-_MAX_CANDIDATES = 20
-_MAX_RECORDS = 40
 _PULL_OVERLAP_HOURS = 24
 _GUARDED_DIRS = ("brain", "raw", EVAL_DIRNAME)
 # The machine's own overrides are guarded too: they are the highest
@@ -199,10 +145,6 @@ def _read_json(path: Path) -> dict[str, object]:
     except (OSError, ValueError):
         return {}
     return value if isinstance(value, dict) else {}
-
-
-def _digest(text: str) -> str:
-    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
 
 
 def _jobs_root(ws: Workspace) -> Path:
@@ -306,118 +248,6 @@ def _rows(value: object) -> list[dict[str, str]]:
 # --- planning -----------------------------------------------------------------
 
 
-def _generated_at(meta: Mapping[str, str]) -> str:
-    try:
-        stamp = json.loads(meta.get("generated", ""))
-    except ValueError:
-        return ""
-    return str(stamp.get("at", "")) if isinstance(stamp, dict) else ""
-
-
-def _gold(ws: Workspace) -> dict[str, str]:
-    """slug -> body digest of every authored page."""
-    return {
-        path.stem: _digest(note.body)
-        for path, note in _iter_notes(ws.bundle)
-        if note.meta.get("type") in GOLD_TYPES
-    }
-
-
-def _records(ws: Workspace) -> list[dict[str, str]]:
-    """Every live record note, oldest first."""
-    found = []
-    # A transcript is instruction-shaped text an agent wrote: pages are not
-    # drafted from it unless the owner says so.
-    skipped = () if ws.flag("sessions", "compile") else ("sessions",)
-    for path, note in _iter_notes(ws.bundle):
-        if note.meta.get("type") != "record" or note.meta.get("status"):
-            continue
-        if note.meta.get("channel") in skipped:
-            continue
-        found.append(
-            {
-                "id": path.stem,
-                "title": note.title,
-                "channel": note.meta.get("channel", ""),
-                "occurred": note.meta.get("occurred", ""),
-                "sensitivity": note.meta.get("sensitivity", ""),
-                "digest": note.meta.get("content_digest", ""),
-                "written": _generated_at(note.meta),
-            }
-        )
-    return sorted(found, key=lambda row: (row["written"], row["id"]))
-
-
-def _compiled(ws: Workspace) -> dict[str, str]:
-    """record id -> the content digest it had when a compile last covered it."""
-    return {
-        str(key): str(value)
-        for key, value in _read_json(ws.state / "compiled.json").items()
-    }
-
-
-def _mark_compiled(ws: Workspace, job: JobRun) -> None:
-    """The records this job was planned over are dealt with."""
-    plan = _read_json(job.directory / PLAN_FILE)
-    covered = _compiled(ws)
-    covered.update({row["id"]: row["digest"] for row in _rows(plan.get("records"))})
-    _write_json(ws.state / "compiled.json", covered)
-
-
-def _awaiting_review(ws: Workspace) -> set[str]:
-    """Records a waiting compile proposal already covers."""
-    waiting: set[str] = set()
-    for job in runs(ws):
-        if job.kind == "compile" and job.status == "proposed":
-            plan = _read_json(job.directory / PLAN_FILE)
-            waiting.update(row["id"] for row in _rows(plan.get("records")))
-    return waiting
-
-
-def _plan_compile(ws: Workspace) -> tuple[dict[str, object], str]:
-    # By content, not by time: a record is new until a compile that was
-    # APPLIED (or that the owner turned down) covered exactly this revision.
-    # A proposal the checks rejected is simply retried; one still waiting for
-    # review is not proposed twice.
-    done = _compiled(ws)
-    waiting = _awaiting_review(ws)
-    fresh = [
-        row
-        for row in _records(ws)
-        if done.get(row["id"]) != row["digest"] and row["id"] not in waiting
-    ]
-    if not fresh:
-        return {}, "no new records since the last compile"
-    return {"records": fresh[:_MAX_RECORDS]}, ""
-
-
-def _plan_dream(ws: Workspace, force: bool) -> tuple[dict[str, object], str]:
-    last = _cursors(ws).get("dream", "")
-    if not force:
-        hours = ws.number("dream", "min_hours")
-        if last and _now() - dt.datetime.fromisoformat(last) < dt.timedelta(
-            hours=hours
-        ):
-            return {}, f"the last dream was less than {hours} h ago"
-        fresh = sum(1 for row in _records(ws) if row["written"] > last)
-        needed = ws.number("dream", "min_new_records")
-        if fresh < needed:
-            return {}, f"{fresh} new records since the last dream; {needed} needed"
-    gold = _gold(ws)
-    candidates = [
-        {
-            "check": finding.check,
-            "note": finding.path.stem,
-            "detail": finding.detail,
-        }
-        for finding in lint(ws.bundle)
-        if finding.check in _DREAM_CHECKS and finding.path.stem in gold
-    ][:_MAX_CANDIDATES]
-    if not candidates:
-        return {}, "lint found nothing to consolidate in the authored pages"
-    return {"candidates": candidates, "cursor": _iso(_now())}, ""
-
-
 def _sources(ws: Workspace, only: str) -> list[dict[str, str]]:
     cursors = _cursors(ws)
     chosen = []
@@ -433,16 +263,57 @@ def _sources(ws: Workspace, only: str) -> list[dict[str, str]]:
                 hours=_PULL_OVERLAP_HOURS
             )
             floor = max(floor, _iso(overlap))
+        # What an agent reads through a connector was said between people:
+        # private, unless the owner said this source is public; and what the
+        # owner said may be used from it goes with every item.
+        found = privacy.decide(ws, channel=name, connector=True, source=entry)
         chosen.append(
             {
                 "name": name,
                 "kind": str(entry.get("kind") or ""),
                 "scope": str(entry.get("scope") or ""),
                 "since": floor,
-                "sensitivity": str(entry.get("sensitivity") or "internal"),
+                "sensitivity": found.level,
+                "use": found.use,
             }
         )
     return chosen
+
+
+def source_tools(ws: Workspace) -> list[str]:
+    """The connector tools the sources of ``ws`` may be read with, each once."""
+    found: dict[str, None] = {}
+    for entry in ws.table("sources").values():
+        tools = entry.get("tools") if isinstance(entry, Mapping) else None
+        for tool in tools if isinstance(tools, list) else []:
+            if isinstance(tool, str) and workspace.CONNECTOR_TOOL.match(tool):
+                found.setdefault(tool)
+    return list(found)
+
+
+def _ask_about_sources(ws: Workspace, only: str) -> None:
+    """Once per connector source the owner has not said it for: is everything
+    from it private, and may anything be used from it?"""
+    for name, entry in ws.table("sources").items():
+        if not isinstance(entry, Mapping) or (only and name != only):
+            continue
+        if privacy.source_rule(entry)[0]:
+            continue
+        questions.add(
+            ws,
+            kind="source",
+            subject=name,
+            text=(
+                f"Is everything the connector source {name!r} brings private, and "
+                "is there anything that may be used from it? (To say what: "
+                f'brainkit privacy source {name} private --use "...")'
+            ),
+            default="private, with no use note: not quoted or reused without asking",
+            answers={
+                "private": ["privacy", "source", name, "private"],
+                "public": ["privacy", "source", name, "public"],
+            },
+        )
 
 
 def _plan_pull(ws: Workspace, only: str) -> tuple[dict[str, object], str]:
@@ -471,6 +342,7 @@ def _plan_pull(ws: Workspace, only: str) -> tuple[dict[str, object], str]:
             )
         except bronze.CaptureError as e:
             raise JobError(f"[sources.{source['name']}]: {e}") from e
+    _ask_about_sources(ws, only)
     return {"sources": sources, "cursor": _iso(_now())}, ""
 
 
@@ -504,80 +376,6 @@ scope, sensitivity and style, and you may not change it.
 </rules>
 """
 
-_PROPOSAL = """
-## Output: complete pages in `proposal/`
-
-Write one file per page you create or change: `proposal/<id>.md`, where
-`<id>` is the page's id (kebab-case; for an existing page, exactly its id).
-Each file is the COMPLETE new page, not a diff:
-
-```markdown
----
-title: "Human title"
-type: "subject"
-derived_from: ["<record-or-source-id>", "<another-id>"]
-tags: ["decision"]
----
-
-Current state first: what is true now, in a few sentences.
-
-<!-- brainkit:history -->
-
-- **YYYY-MM-DD** [stated] what was said, and by whom (the-note-id-it-came-from)
-```
-
-- `type` is `subject` (needs at least two `derived_from` ids) or `note`.
-- `derived_from` lists the ids of the notes you actually read for the page.
-  Every number, date and quoted phrase above the history marker must occur
-  in those notes (in their text, or as their date, people or link). Do not
-  write today's date or anything else you worked out yourself: say "not yet
-  confirmed", not a date you computed.
-- Every history line starts `- **YYYY-MM-DD** [tag] `. When the source gives
-  no date for an event, use the date the note itself carries.
-- To change an existing page, start from its full current text
-  (`read <id> --level full`), keep every existing history line exactly, add
-  new lines at the end, and keep every number, date, quotation and link that
-  is still true. Do not shorten a page by more than a third.
-- History tags: `stated`, `observed`, `inferred`, `suggested`.
-- When sources disagree, keep both statements with their dates and add
-  `> **Status: Disputed**` naming both sides. Do not pick a winner.
-- Never set `verified`, `origin`, `generated`, `derived_digests` or
-  `sensitivity` (a page is as sensitive as the notes it derives from; brainkit
-  works that out).
-  Use `supersedes` / `superseded_by` only when one decision plainly replaces
-  another; such a change always waits for the owner's review.
-- At most {max_changes} files. Prefer extending a page to creating one:
-  search before you write.
-
-When you are done, write `summary.md`: what you changed and why, the
-conflicts you flagged, and questions for the owner. Then stop.
-"""
-
-_COMPILE = """
-## Task: compile new records into the authored pages
-
-`plan.json` lists the records captured since the last compile. For each one,
-read it (`read <id> --level full`), then update the pages it bears on: the
-people, organizations, decisions, risks, open questions and topics it
-mentions, and the overview if the picture changed. A record that changes
-nothing needs no page.
-"""
-
-_DREAM = """
-## Task: consolidate the authored pages
-
-`plan.json` lists what a mechanical check found in the authored pages:
-near-duplicates, pages whose sources changed after they were written,
-thinly supported pages, pages that still link to a superseded decision,
-overloaded hubs. Work through them. Merge by extending the better page and
-leaving the other untouched with a note in `summary.md` (never delete);
-re-read the sources of a stale page and correct it; add the missing second
-source or say that there is none.
-
-You may NOT rewrite records or sources, and a page a person has verified is
-off limits: describe the change you would make to it in `summary.md` instead.
-"""
-
 _PULL = """
 ## Task: save what is new, verbatim
 
@@ -604,19 +402,14 @@ and why, and anything you could not read. Then stop.
 """
 
 
-def _prompt(ws: Workspace, kind: str) -> str:
+def _prompt(ws: Workspace) -> str:
     rules_path = ws.root / RULES_FILENAME
     rules = (
         rules_path.read_text(encoding="utf-8")
         if rules_path.is_file()
         else "(no RULES.md in this workspace)"
     )
-    text = _COMMON.format(name=ws.name, root=ws.root, rules=rules.strip())
-    if kind == "pull":
-        return text + _PULL
-    task = _COMPILE if kind == "compile" else _DREAM
-    limit = ws.number(kind, "max_changes")
-    return text + task + _PROPOSAL.format(max_changes=limit)
+    return _COMMON.format(name=ws.name, root=ws.root, rules=rules.strip()) + _PULL
 
 
 # --- the guard: nothing outside the job folder may change -----------------------
@@ -694,249 +487,19 @@ def _guard(
     return strayed
 
 
-# --- checking a proposal ----------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class _Page:
-    slug: str
-    path: Path
-    meta: dict[str, object]
-    body: str
-    existing: Path | None
-    # Where the gate must see it come from so that it updates the same note.
-    namespace: str = GOLD_NAMESPACE
-    relative: str = ""
-
-
-def _check(ws: Workspace, run: JobRun) -> tuple[list[_Page], list[str], bool]:
-    """Read a proposal; return its pages, what is wrong, and whether any page
-    needs a person's review regardless of the review setting."""
-    proposal = run.directory / PROPOSAL_DIR
-    problems: list[str] = []
-    pages: list[_Page] = []
-    needs_review = False
-    plan = _read_json(run.directory / PLAN_FILE)
-    base = plan.get("gold")
-    base_digests = base if isinstance(base, dict) else {}
-    notes = _by_slug(ws.bundle)
-    files = sorted(proposal.iterdir()) if proposal.is_dir() else []
-    proposed = {path.stem for path in files if path.suffix == ".md"}
-    for path in files:
-        if path.suffix != ".md" or not path.is_file():
-            problems.append(f"{path.name}: only <id>.md files belong in proposal/")
-            continue
-        slug = path.stem
-        text = path.read_text(encoding="utf-8", errors="replace")
-        broken = _frontmatter_problem(text)
-        if broken:
-            problems.append(f"{path.name}: {broken}")
-            continue
-        meta = _typed_meta(text)
-        body = parse_note(text).body.strip()
-        where = f"{path.name}:"
-        if slug != _safe_slug(slug):
-            problems.append(f"{where} the file name must be a kebab-case id")
-        if meta.get("slug") not in (None, slug):
-            problems.append(f"{where} `slug` differs from the file name")
-        if meta.get("type") not in GOLD_TYPES:
-            problems.append(f"{where} type must be one of {', '.join(GOLD_TYPES)}")
-        if not body:
-            problems.append(f"{where} empty body")
-        for key in _FORBIDDEN_KEYS:
-            if key in meta:
-                problems.append(f"{where} a job may not set `{key}`")
-        if meta.get("status") not in (None, "", "draft"):
-            problems.append(f"{where} a job may only set status to draft")
-        if any(key in meta for key in _REVIEW_KEYS):
-            needs_review = True
-        derived = [str(d) for d in _list(meta.get("derived_from"))]
-        if not derived:
-            problems.append(
-                f"{where} needs `derived_from` (the notes it was read from)"
-            )
-        for name in derived:
-            if name not in notes and name not in proposed:
-                problems.append(f"{where} derived_from {name!r} is not a note")
-        flags = [f for f in trust.labels(body) if f in ("injection", "secret")]
-        if flags:
-            problems.append(f"{where} the text is flagged {', '.join(flags)}")
-        existing = notes.get(slug)
-        if existing is None:
-            pages.append(_Page(slug, path, meta, body, None, relative=f"{slug}.md"))
-            continue
-        old_path, old = existing
-        filed = _NAMESPACED.match(old.meta.get("origin", ""))
-        if old.meta.get("type") not in GOLD_TYPES:
-            kind = old.meta.get("type")
-            problems.append(f"{where} {slug} is a {kind}; a job cannot replace it")
-            continue
-        if filed is None:
-            problems.append(
-                f"{where} {slug} was filed without a namespace, so only its own "
-                "folder can update it (re-file it once with --namespace gold)"
-            )
-            continue
-        if _human_verified(old):
-            problems.append(f"{where} {slug} is human-verified: off limits")
-        if base_digests.get(slug) != _digest(old.body):
-            problems.append(f"{where} {slug} changed since this job was planned")
-        rewrite = _rewrite_problem(
-            old.body.strip(), body, force=False, expect_digest=None
-        )
-        if rewrite:
-            problems.append(f"{where} {rewrite.removesuffix('; use --force to allow')}")
-        # Whatever the page stated before must still be stated: a rewrite
-        # that quietly drops a number, a date or a quotation loses a fact.
-        lost = trust.ungrounded(old.body.partition(_HISTORY)[0], [body])
-        if lost:
-            shown = ", ".join(repr(item[:40]) for item in lost[:3])
-            problems.append(
-                f"{where} drops {len(lost)} literal(s) the page had: {shown}"
-            )
-        pages.append(
-            _Page(slug, path, meta, body, old_path, filed.group(1), filed.group(2))
-        )
-    limit = ws.number(run.kind, "max_changes")
-    if limit and len(pages) > limit:
-        problems.append(f"{len(pages)} pages proposed; the limit is {limit}")
-    if not files:
-        problems.append("the agent proposed nothing")
-    return pages, problems, needs_review
-
-
-def _stamp(ws: Workspace, run: JobRun, pages: Sequence[_Page]) -> Path:
-    """The pages as they will be filed: the agent's text, plus what brainkit
-    itself decides (the id, who wrote it). One folder per namespace, each page
-    at the path its note was first filed from. The gate then stamps each page
-    as sensitive as the most sensitive note it derives from."""
-    staged = run.directory / "apply"
-    shutil.rmtree(staged, ignore_errors=True)
-    for page in pages:
-        meta = dict(page.meta)
-        meta.setdefault("title", page.slug)
-        meta["slug"] = page.slug
-        meta.setdefault("author", f"agent:{run.kind}")
-        target = staged / page.namespace / page.relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(f"{_frontmatter(meta)}\n\n{page.body}\n", encoding="utf-8")
-    return staged
-
-
-def _findings(ws: Workspace) -> set[tuple[str, str, str, str]]:
-    return {
-        (finding.severity, finding.check, finding.path.stem, finding.detail)
-        for finding in lint(ws.bundle)
-    }
-
-
-def _eval_scores(ws: Workspace) -> tuple[float, float] | None:
-    cases_path = ws.root / EVAL_DIRNAME / "cases.jsonl"
-    if not cases_path.is_file():
-        return None
-    cases = load_cases(cases_path)
-    if not cases:
-        return None
-    summary = evaluate(ws.bundle, cases).summary().get("all", {})
-    return summary.get("recall", 0.0), summary.get("mrr", 0.0)
-
-
-def _apply(ws: Workspace, run: JobRun, pages: Sequence[_Page]) -> list[str]:
-    """File a checked proposal. Returns problems; on any, nothing has changed."""
-    before_dir = run.directory / "before"
-    shutil.rmtree(before_dir, ignore_errors=True)
-    before_dir.mkdir(parents=True)
-    with _writer_lock(ws.bundle):
-        staged = _stamp(ws, run, pages)
-        lint_before = _findings(ws)
-        scores_before = _eval_scores(ws)
-        for page in pages:
-            if page.existing is not None:
-                shutil.copy2(page.existing, before_dir / page.existing.name)
-        problems: list[str] = []
-        written: dict[str, Path] = {}
-        for folder in sorted(staged.iterdir()):
-            try:
-                outcome = ingest_notes(folder, ws.bundle, namespace=folder.name)
-            except ValueError as e:
-                problems.append(str(e))
-                continue
-            problems += outcome.refused + outcome.skipped
-            written.update({path.stem: path for path in outcome.written})
-        if not problems:
-            changed = {page.slug for page in pages}
-            for severity, check, slug, detail in sorted(_findings(ws) - lint_before):
-                if severity == "error" or (
-                    check in _BLOCKING_WARNINGS and slug in changed
-                ):
-                    problems.append(f"lint {check} on {slug}: {detail}")
-            scores_after = _eval_scores(ws)
-            if scores_before and scores_after:
-                for label, old, new in zip(
-                    ("Recall@5", "MRR"), scores_before, scores_after, strict=True
-                ):
-                    if new < old - 1e-9:
-                        problems.append(
-                            f"eval {label} fell from {old:.3f} to {new:.3f}"
-                        )
-        if problems:
-            for page in pages:
-                target = written.get(page.slug)
-                if page.existing is not None:
-                    _atomic_write(
-                        page.existing,
-                        (before_dir / page.existing.name).read_text(encoding="utf-8"),
-                    )
-                elif target is not None and target.is_file():
-                    _unlink(target)
-            build_index(ws.bundle)
-            return problems
-        notes = _by_slug(ws.bundle)
-        _write_json(
-            run.directory / CHANGESET_FILE,
-            {
-                "applied_at": _iso(_now()),
-                "pages": [
-                    {
-                        "id": page.slug,
-                        "path": notes[page.slug][0].relative_to(ws.root).as_posix(),
-                        "created": page.existing is None,
-                        "after": _digest(notes[page.slug][1].body),
-                    }
-                    for page in pages
-                    if page.slug in notes
-                ],
-            },
-        )
-    return []
-
-
-def _report(run: JobRun, pages: Sequence[_Page], extra: Sequence[str] = ()) -> None:
+def _report(run: JobRun, extra: Sequence[str] = ()) -> None:
     lines = [
         f"# {run.kind} {run.id}",
         "",
         f"Status: **{run.status}**" + (f" — {run.message}" if run.message else ""),
         "",
     ]
-    if pages:
-        lines += ["## Pages", ""]
-        for page in pages:
-            verb = "update" if page.existing is not None else "create"
-            derived = ", ".join(str(d) for d in _list(page.meta.get("derived_from")))
-            lines.append(f"- {verb} `{page.slug}` (from: {derived or 'nothing'})")
-        lines.append("")
     if run.problems:
         lines += ["## Problems", ""] + [f"- {p}" for p in run.problems] + [""]
     lines += list(extra)
     summary = run.directory / "summary.md"
     if summary.is_file():
         lines += ["## The agent's summary", "", summary.read_text(encoding="utf-8")]
-    if run.status == "proposed":
-        lines += [
-            "",
-            f"Review `{PROPOSAL_DIR}/`, then `brainkit proposals apply {run.id}` "
-            f"or `brainkit proposals reject {run.id}`.",
-        ]
     (run.directory / REPORT_FILE).write_text(
         "\n".join(lines).rstrip() + "\n", encoding="utf-8"
     )
@@ -985,18 +548,24 @@ def _agent_argv(
     if not command:
         raise JobError("[agent] command is not set")
     extra = ws.strings("agent", f"args_{kind}")
-    if kind == "pull" and not extra:
+    # What each source says its connector may be read with: those tools and
+    # no others, so nobody writes a tool list by hand.
+    tools = source_tools(ws) if kind == "pull" else []
+    claude = Path(command[0]).name == "claude"
+    if kind == "pull" and not extra and not (tools and claude):
         raise JobError(
-            "pull needs [agent] args_pull: the exact read-only connector tools "
-            "the agent may use (never an open tool set)"
+            "pull needs the exact read-only connector tools the agent may use "
+            "(never an open tool set): name them per source (`brainkit sources "
+            "add NAME --kind KIND --tool mcp__<server>__<tool> ...`), or, for an "
+            "agent other than Claude Code, set [agent] args_pull"
         )
-    if not extra and Path(command[0]).name == "claude":
+    if not extra and claude:
         reach = reach or ws.root
         extra = [
             "--add-dir",
             str(reach),
             "--allowedTools",
-            _claude_rules(job, reach, edit_reach),
+            ",".join([_claude_rules(job, reach, edit_reach), *tools]),
         ]
     if ws.text("agent", "prompt") == "argument":
         return [*command, *extra, _INSTRUCTION], ""
@@ -1020,29 +589,19 @@ def run(
     kind: str,
     *,
     source: str = "",
-    force: bool = False,
     plan_only: bool = False,
     spawn: Spawn = _spawn,
 ) -> JobRun:
-    """Plan a job, run the agent, guard the workspace, check what it proposed
-    and (with ``review = "auto"``) apply it."""
+    """Plan a job, run the agent, guard the workspace and capture what the
+    agent saved."""
     if kind not in KINDS:
         raise JobError(f"unknown job kind {kind!r}: one of {', '.join(KINDS)}")
-    if kind != "pull" and not ws.is_writer:
-        raise JobError(
-            f"{kind} runs on the writer ({ws.writer}); this machine is {ws.machine}"
-        )
     if not plan_only and in_job_window(ws.bundle):
         # Before a job folder exists: one agent at a time in a workspace.
         raise JobError(
             "another agent job is running in this workspace; try again when it ends"
         )
-    if kind == "pull":
-        plan, nothing = _plan_pull(ws, source)
-    elif kind == "compile":
-        plan, nothing = _plan_compile(ws)
-    else:
-        plan, nothing = _plan_dream(ws, force)
+    plan, nothing = _plan_pull(ws, source)
     if nothing:
         return JobRun(
             id="", kind=kind, directory=ws.root, status="nothing", message=nothing
@@ -1052,12 +611,10 @@ def run(
             ws, kind, ws.root
         )  # a misconfigured agent fails before a job exists
     job = _new_job(ws, kind)
-    plan.update(
-        {"id": job.id, "kind": kind, "created_at": _iso(_now()), "gold": _gold(ws)}
-    )
+    plan.update({"id": job.id, "kind": kind, "created_at": _iso(_now())})
     _write_json(job.directory / PLAN_FILE, plan)
-    (job.directory / PROMPT_FILE).write_text(_prompt(ws, kind), encoding="utf-8")
-    work = job.directory / (PULL_DIR if kind == "pull" else PROPOSAL_DIR)
+    (job.directory / PROMPT_FILE).write_text(_prompt(ws), encoding="utf-8")
+    work = job.directory / PULL_DIR
     work.mkdir()
     for entry in _rows(plan.get("sources")):
         (work / entry["name"]).mkdir()
@@ -1089,17 +646,15 @@ def run(
         job.status = "failed"
         job.message = "the agent changed files outside its job folder"
         job.problems = strayed
-        _report(job, [])
+        _report(job)
         return _save(job)
     if code != 0:
         job.status = "failed"
         job.message = f"the agent exited with {code}"
         job.problems = [output.strip().splitlines()[-1][:300]] if output.strip() else []
-        _report(job, [])
+        _report(job)
         return _save(job)
-    if kind == "pull":
-        return _finish_pull(ws, job, plan)
-    return _finish_proposal(ws, job, plan)
+    return _finish_pull(ws, job, plan)
 
 
 def _finish_pull(ws: Workspace, job: JobRun, plan: Mapping[str, object]) -> JobRun:
@@ -1108,6 +663,8 @@ def _finish_pull(ws: Workspace, job: JobRun, plan: Mapping[str, object]) -> JobR
         name = entry["name"]
         folder = job.directory / PULL_DIR / name
         forced = {"channel": name, "sensitivity": entry["sensitivity"]}
+        if entry.get("use"):
+            forced["use"] = entry["use"]
         payloads = [
             p
             for p in folder.iterdir()
@@ -1119,9 +676,11 @@ def _finish_pull(ws: Workspace, job: JobRun, plan: Mapping[str, object]) -> JobR
             with outside_job(ws.bundle) as free:
                 # (Stored here only on the writer, and only while no other
                 # job's window is open: else it waits in the inbox.)
+                # (And the writer by what the profile says NOW: an agent
+                # may have run for an hour.)
                 outcome = (
                     bronze.capture_batch(ws, folder, forced=forced)
-                    if ws.is_writer and free
+                    if free and workspace.writes(ws)
                     else None
                 )
             if outcome is None:
@@ -1138,104 +697,7 @@ def _finish_pull(ws: Workspace, job: JobRun, plan: Mapping[str, object]) -> JobR
         _set_cursor(ws, f"pull:{name}", str(plan["cursor"]))
     job.status = "captured"
     job.message = "; ".join(notes)
-    _report(job, [])
-    return _save(job)
-
-
-def _finish_proposal(ws: Workspace, job: JobRun, plan: Mapping[str, object]) -> JobRun:
-    pages, problems, needs_review = _check(ws, job)
-    job.changed = [page.slug for page in pages]
-    if problems:
-        job.status = "rejected"
-        job.message = "the proposal did not pass the checks; nothing was changed"
-        job.problems = problems
-        _report(job, pages)
-        return _save(job)
-    if job.kind == "dream":
-        # A dream is paced by time: one that proposed counts as having run.
-        _set_cursor(ws, job.kind, str(plan["cursor"]))
-    if ws.review(job.kind) != "auto" or needs_review:
-        job.status = "proposed"
-        job.message = (
-            "holds a supersession: waiting for review"
-            if needs_review and ws.review(job.kind) == "auto"
-            else "waiting for review"
-        )
-        _report(job, pages)
-        return _save(job)
-    return _apply_checked(ws, job, pages)
-
-
-def _apply_checked(ws: Workspace, job: JobRun, pages: Sequence[_Page]) -> JobRun:
-    problems = _apply(ws, job, pages)
-    if problems:
-        job.status = "rejected"
-        job.message = "applying it made the brain worse; it was rolled back"
-        job.problems = problems
-    else:
-        job.status = "applied"
-        job.message = f"{len(pages)} page(s) filed"
-        _mark_compiled(ws, job)
-    _report(job, pages)
-    return _save(job)
-
-
-def apply(ws: Workspace, job_id: str) -> JobRun:
-    """Apply a proposal that was waiting for review."""
-    job = load(ws, job_id)
-    if job.status != "proposed":
-        raise JobError(f"{job.id} is {job.status}, not waiting for review")
-    pages, problems, _ = _check(ws, job)
-    if problems:
-        job.status = "rejected"
-        job.message = "the proposal no longer passes the checks; nothing was changed"
-        job.problems = problems
-        _report(job, pages)
-        return _save(job)
-    return _apply_checked(ws, job, pages)
-
-
-def reject(ws: Workspace, job_id: str) -> JobRun:
-    """Turn a waiting proposal down. Its files stay for the record."""
-    job = load(ws, job_id)
-    if job.status != "proposed":
-        raise JobError(f"{job.id} is {job.status}, not waiting for review")
-    job.status = "rejected"
-    job.message = "rejected by the owner"
-    _mark_compiled(ws, job)  # the owner looked: do not propose it again
-    return _save(job)
-
-
-def undo(ws: Workspace, job_id: str) -> JobRun:
-    """Put back what an applied job changed, if nothing touched it since."""
-    job = load(ws, job_id)
-    changeset = _read_json(job.directory / CHANGESET_FILE)
-    entries = [e for e in _list(changeset.get("pages")) if isinstance(e, dict)]
-    if job.status != "applied" or not entries:
-        raise JobError(f"{job.id} is {job.status}: there is nothing to undo")
-    with _writer_lock(ws.bundle):
-        notes = _by_slug(ws.bundle)
-        drifted = [
-            str(entry["id"])
-            for entry in entries
-            if str(entry["id"]) not in notes
-            or _digest(notes[str(entry["id"])][1].body) != entry["after"]
-        ]
-        if drifted:
-            raise JobError(
-                "changed since the job applied them, so not undone: "
-                + ", ".join(drifted)
-            )
-        for entry in entries:
-            path = notes[str(entry["id"])][0]
-            if entry.get("created"):
-                _unlink(path)
-            else:
-                saved = job.directory / "before" / path.name
-                _atomic_write(path, saved.read_text(encoding="utf-8"))
-        build_index(ws.bundle)
-    job.status = "undone"
-    job.message = f"{len(entries)} page(s) put back"
+    _report(job)
     return _save(job)
 
 

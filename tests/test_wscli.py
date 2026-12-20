@@ -63,55 +63,21 @@ def _note(path: Path, body: str = "The ledger uses Postgres 16.") -> Path:
 
 
 class TestInitAndConfig:
-    def test_init_creates_and_then_has_nothing_to_do(
+    def test_setup_creates_where_it_is_told_and_is_safe_to_repeat(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        root = tmp_path / "proj"
-        code, out, _ = _run(
-            capsys,
-            "init",
-            str(root),
-            "--name",
-            "proj",
-            "--git",
-            "local",
-            "--git-remote",
-            "backup",
-            "--git-url",
-            "git@example.test:proj.git",
-            "--peer",
-            "hub:brains/proj",
-        )
-        assert code == 0
-        assert "this machine (testbox) is the writer" in out
-        assert "wrote brainkit.toml" in out
-        loaded = wsp.load(root)
-        assert loaded.text("git", "mode") == "local"
-        assert loaded.text("git", "remote") == "backup"
-        assert loaded.peer == "hub:brains/proj"
-        code, out, _ = _run(capsys, "init", str(root))
-        assert code == 0 and "nothing to do: already complete" in out
-
-    def test_init_as_a_mirror_and_a_bad_name(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        code, out, _ = _run(capsys, "init", str(tmp_path / "m"), "--writer", "hub")
-        assert code == 0
-        assert "is a mirror of 'hub'" in out
-        assert "run `brainkit sync` to fetch the brain" in out
-        code, _, err = _run(capsys, "init", str(tmp_path / "x"), "--name", "Bad Name")
-        assert code == 2 and "invalid workspace name" in err
-
-    def test_workspaces_lists_the_registry(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        code, out, _ = _run(capsys, "workspaces")
-        assert code == 0 and "No workspaces registered" in out
-        wsp.init(tmp_path / "a")
-        wsp.register("gone", tmp_path / "gone")
-        _, out, _ = _run(capsys, "workspaces")
-        assert f"a\t{(tmp_path / 'a').resolve()}\n" in out
-        assert "gone" in out and "(missing)" in out
+        root, repo = tmp_path / "proj", tmp_path / "code"
+        repo.mkdir()
+        argv = ("setup", "proj", "--dir", str(root), "--repo", str(repo), "--no-timer")
+        code, out, _ = _run(capsys, *argv)
+        assert code == 0 and "Workspace 'proj' at " in out
+        assert wsp.load(root).is_writer
+        assert _run(capsys, *argv)[0] == 0
+        code, _, err = _run(capsys, "setup", "Bad Name", "--no-timer")
+        assert code != 0 and "name" in err
+        # What this machine knows is said where no workspace is.
+        code, out, _ = _run(capsys, "doctor")
+        assert f"known here: proj at {root}" in out
 
     def test_config_shows_values_and_their_origin(
         self, ws: Workspace, capsys: pytest.CaptureFixture[str]
@@ -121,7 +87,7 @@ class TestInitAndConfig:
         assert "# workspace acme at" in out and "(writer)" in out
         assert json.loads(out.split("\n", 2)[2])["git"]["mode"] == "off"
         assert _run(capsys, "config", "git.mode")[1].strip() == '"off"  (profile)'
-        assert _run(capsys, "config", "dream.min_hours")[1].strip() == "24  (built-in)"
+        assert _run(capsys, "config", "research.days")[1].strip() == "7  (built-in)"
         code, _, err = _run(capsys, "config", "nope.key")
         assert code == 1 and "nope.key: not set" in err
         assert _run(capsys, "config", "toplevel")[0] == 1
@@ -182,9 +148,10 @@ class TestContext:
     ) -> None:
         _, out, _ = _run(capsys, "pointer")
         assert 'brainkit --workspace "acme" context' in out
-        assert "## Project brain" in out
+        assert "## Project brain: acme" in out
         _, out, _ = _run(capsys, "--brain", "brain", "pointer")
         assert 'brainkit --brain "brain" context' in out
+        assert 'brainkit --brain "brain" map' in out
         target = ws.root / "AGENTS.md"
         assert _run(capsys, "pointer", "--write", str(target))[0] == 0
         assert "--workspace" in target.read_text("utf-8")
@@ -283,19 +250,22 @@ class TestCapture:
         assert "set aside: x.txt" in err
         assert "pending: file:deck.pdf: needs pdftotext" in err
 
-    def test_tombstone_and_undo(
+    def test_forget_a_captured_item_and_undo(
         self, ws: Workspace, capsys: pytest.CaptureFixture[str]
     ) -> None:
         _note(ws.root / "a.md", "We chose Postgres.")
         _run(capsys, "capture", "a.md")
-        code, out, _ = _run(capsys, "tombstone", "file", "a.md")
-        assert code == 0 and "done: file:a.md" in out
+        # (`forget` takes a captured item by its channel and id as well.)
+        code, out, _ = _run(capsys, "forget", "file:a.md")
+        assert (
+            code == 0 and "forgotten (hidden from every reader now): file-a-md-" in out
+        )
         assert _run(capsys, "search", "postgres")[0] == 1
-        assert "nothing to do" in _run(capsys, "tombstone", "file", "a.md")[1]
-        assert "done" in _run(capsys, "tombstone", "file", "a.md", "--undo")[1]
+        assert "nothing to do" in _run(capsys, "forget", "file:a.md")[1]
+        assert "back: " in _run(capsys, "forget", "file:a.md", "--undo")[1]
         assert _run(capsys, "search", "postgres")[0] == 0
-        code, _, err = _run(capsys, "tombstone", "file", "never-seen")
-        assert code == 1 and "was never captured" in err
+        code, _, err = _run(capsys, "forget", "file:never-seen")
+        assert code == 1 and "no note 'file:never-seen'" in err
 
 
 class TestMirror:
@@ -316,7 +286,7 @@ class TestMirror:
         assert "already queued for testbox" in _run(capsys, "capture", "a.md")[1]
         code, out, _ = _run(capsys, "ingest", str(pack))
         assert code == 0 and "Queued 'ai agents' for the writer" in out
-        for command in (["rebuild"], ["index"], ["export", "llms-txt", "--write"]):
+        for command in (["rebuild"],):
             code, _, err = _run(capsys, *command)
             assert code == 1 and "is a mirror" in err
         code, _, err = _run(capsys, "normalize")
@@ -386,7 +356,7 @@ class TestSessions:
         path.write_text("".join(json.dumps(line) + "\n" for line in lines), "utf-8")
         return path
 
-    def test_hook_capture_list_brief_and_resume(
+    def test_hook_capture_list_and_brief(
         self,
         ws: Workspace,
         tmp_path: Path,
@@ -411,68 +381,8 @@ class TestSessions:
         assert rows[0]["machine"] == "testbox" and rows[0]["ended"] is False
         _, out, _ = _run(capsys, "session", "brief", "ssss")
         assert "Start with a dry run." in out
-        code, out, _ = _run(capsys, "session", "resume", "--print")
-        assert code == 0
-        assert out.strip().endswith("claude --resume ssssssss")
-        assert out.startswith("cd ")
-        code, _, err = _run(capsys, "session", "resume", "nope", "--print")
+        code, _, err = _run(capsys, "session", "brief", "nope")
         assert code == 1 and "Error:" in err
-
-    def test_resume_executes_the_agent(
-        self,
-        ws: Workspace,
-        tmp_path: Path,
-        capsys: pytest.CaptureFixture[str],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        transcript = self._transcript(ws, tmp_path)
-        sessions.capture(ws, "s" * 8, transcript, ws.root)
-        ran: list[list[str]] = []
-        monkeypatch.setattr(
-            "brainkit.wscli.os.execvp", lambda name, argv: ran.append(argv)
-        )
-        code, _, err = _run(capsys, "session", "resume")
-        assert code == 0 and ran == [["claude", "--resume", "s" * 8]]
-        assert "resuming in" in err
-
-    def test_resume_refuses_a_repository_in_another_state(
-        self,
-        ws: Workspace,
-        capsys: pytest.CaptureFixture[str],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        plan = sessions.ResumePlan(
-            session_id="abc",
-            new_id="",
-            cwd=ws.root,
-            argv=["claude", "--resume", "abc"],
-            source=ws.root,
-            destination=None,
-            warnings=["the session was on branch main, this checkout is on dev"],
-            repo_mismatch=True,
-            conflict="",
-        )
-        monkeypatch.setattr("brainkit.wscli.sessions.plan_resume", lambda ws, ref: plan)
-        installed: list[object] = []
-        monkeypatch.setattr("brainkit.wscli.sessions.install", installed.append)
-        code, _, err = _run(capsys, "session", "resume", "--print")
-        assert code == 1 and "not where the session left it" in err
-        assert "warning: the session was on branch main" in err and not installed
-        code, out, _ = _run(
-            capsys, "session", "resume", "--print", "--ignore-repo-state"
-        )
-        assert code == 0 and "claude --resume abc" in out and installed == [plan]
-
-    def test_resume_on_a_mirror_syncs_first(
-        self,
-        ws: Workspace,
-        capsys: pytest.CaptureFixture[str],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _mirror(ws, monkeypatch)
-        code, _, err = _run(capsys, "session", "resume", "--print")
-        assert "not synced first (no peer configured)" in err
-        assert code == 1  # and there is nothing to resume
 
     def test_hooks_snippet_sweep_and_a_hook_that_cannot_fail(
         self,
@@ -521,14 +431,8 @@ class TestSync:
         _run(capsys, "capture", "a.md")
         mirror_root = tmp_path / "mirror"
         monkeypatch.setenv("BRAINKIT_MACHINE", "laptop")
-        _run(
-            capsys,
-            "init",
-            str(mirror_root),
-            "--name",
-            "acme-mirror",
-            "--writer",
-            "testbox",
+        wsp.init(
+            mirror_root, name="acme-mirror", overrides={"sync": {"writer": "testbox"}}
         )
         (mirror_root / ".brainkit" / "local.toml").write_text(
             f"[sync]\npeer = {json.dumps(str(ws.root))}\n", "utf-8"
@@ -626,8 +530,8 @@ class TestJobs:
     ) -> None:
         table = wscli.runners()
         assert set(table) == set(wsp.JOB_KINDS)
-        assert table["compile"](ws) == jobs.Outcome(
-            "compile", "skipped", "no new records since the last compile"
+        assert table["pull"](ws) == jobs.Outcome(
+            "pull", "skipped", "no [sources.*] configured in the profile"
         )
         assert table["doctor"](ws).status == "ok"
         laptop = _mirror(ws, monkeypatch)
@@ -647,7 +551,7 @@ class TestJobs:
         _run(capsys, "capture", "a.md")
         mirror_root = tmp_path / "mirror"
         monkeypatch.setenv("BRAINKIT_MACHINE", "laptop")
-        _run(capsys, "init", str(mirror_root), "--writer", "testbox")
+        wsp.init(mirror_root, overrides={"sync": {"writer": "testbox"}})
         (mirror_root / ".brainkit" / "local.toml").write_text(
             f"[sync]\npeer = {json.dumps(str(ws.root))}\n", "utf-8"
         )
@@ -656,150 +560,93 @@ class TestJobs:
         assert (mirror_root / "brain" / ".brainkit" / "cache" / "tokens.json").is_file()
 
 
+# What the scripted agent saves on a pull: one item, and a file with no envelope.
+_THREAD = json.dumps(
+    {
+        "pull/chat/t.json": '[{"user": "a", "text": "SSO by January"}]',
+        "pull/chat/t.json.envelope.json": '{"external_id": "C1/1.1"}',
+        "pull/chat/loose.txt": "no envelope",
+    }
+)
+
+
 class TestAgentJobs:
-    def _records(self, ws: Workspace, capsys: pytest.CaptureFixture[str]) -> list[str]:
-        _note(ws.root / "kickoff.md", "The ledger uses Postgres 16.")
-        _note(ws.root / "review.md", "Postgres 16 was approved by security.")
-        _run(capsys, "capture", "kickoff.md", "review.md")
-        return [bronze.record_slug("file", n) for n in ("kickoff.md", "review.md")]
-
-    def _page(self, derived: list[str]) -> str:
-        return (
-            '---\ntitle: "Ledger database"\ntype: "subject"\n'
-            f"derived_from: {json.dumps(derived)}\n---\n\n"
-            "The ledger runs on Postgres 16, approved by security.\n"
+    def _sources(self, ws: Workspace) -> None:
+        local = ws.local / "local.toml"
+        local.write_text(
+            local.read_text("utf-8") + '[sources.chat]\nkind = "slack"\nscope = "C1"\n',
+            "utf-8",
         )
 
-    def test_compile_propose_review_apply_undo(
-        self,
-        ws: Workspace,
-        capsys: pytest.CaptureFixture[str],
-        monkeypatch: pytest.MonkeyPatch,
+    def test_proposals_with_no_job_to_show(
+        self, ws: Workspace, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        assert "nothing to do: no new records" in _run(capsys, "compile")[1]
         assert "No agent jobs have run" in _run(capsys, "proposals", "list")[1]
-        records = self._records(ws, capsys)
-        code, out, _ = _run(capsys, "compile", "--plan-only")
-        assert code == 0 and "planned" in out
-        monkeypatch.setenv(
-            "FAKE_AGENT_FILES",
-            json.dumps({"proposal/ledger-database.md": self._page(records)}),
-        )
-        code, out, _ = _run(capsys, "compile")
-        assert code == 0 and "proposed — waiting for review" in out
-        assert "brainkit proposals apply" in out
-        job = next(r for r in agentjob.runs(ws) if r.status == "proposed")
-        _, out, _ = _run(capsys, "proposals", "list")
-        assert job.id in out and "proposed" in out
-        assert (
-            "create `ledger-database`" in _run(capsys, "proposals", "show", job.id)[1]
-        )
-        code, out, _ = _run(capsys, "proposals", "apply", job.id)
-        assert code == 0 and "applied — 1 page(s) filed" in out
-        assert _run(capsys, "search", "ledger", "--kind", "subject")[0] == 0
-        code, out, _ = _run(capsys, "proposals", "undo", job.id)
-        assert code == 0 and "undone" in out
         code, _, err = _run(capsys, "proposals", "apply", "no-such-job")
         assert code == 1 and "no job" in err
 
-    def test_a_rejected_proposal_exits_nonzero(
+    def test_a_failed_job_exits_nonzero(
         self,
         ws: Workspace,
         capsys: pytest.CaptureFixture[str],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        self._records(ws, capsys)
-        monkeypatch.setenv(
-            "FAKE_AGENT_FILES", json.dumps({"proposal/x.md": "no frontmatter"})
-        )
-        code, out, err = _run(capsys, "compile")
-        assert code == 1 and "rejected" in out and "x.md" in err
-        job = agentjob.runs(ws)[0]
-        assert "Status: **rejected**" in _run(capsys, "proposals", "show", job.id)[1]
-
-    def test_auto_review_commits_when_git_is_on(
-        self,
-        ws: Workspace,
-        capsys: pytest.CaptureFixture[str],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        records = self._records(ws, capsys)
-        local = ws.local / "local.toml"
-        local.write_text(
-            local.read_text("utf-8")
-            + '[compile]\nreview = "auto"\n[git]\nmode = "local"\n',
-            "utf-8",
-        )
-        for name in ("AUTHOR", "COMMITTER"):
-            monkeypatch.setenv(f"GIT_{name}_NAME", "t")
-            monkeypatch.setenv(f"GIT_{name}_EMAIL", "t@example.test")
-        monkeypatch.setenv(
-            "FAKE_AGENT_FILES",
-            json.dumps({"proposal/ledger-database.md": self._page(records)}),
-        )
-        code, out, _ = _run(capsys, "compile")
-        assert code == 0 and "applied" in out
-        assert (ws.root / ".git").is_dir()
-        job = agentjob.runs(ws)[0]
-        assert _run(capsys, "proposals", "undo", job.id)[0] == 0
-        outcome = wscli.runners()["compile"](wsp.load(ws.root))
-        assert outcome.status == "skipped"
-
-    def test_the_scheduled_runner_reports_applied_work(
-        self,
-        ws: Workspace,
-        capsys: pytest.CaptureFixture[str],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        records = self._records(ws, capsys)
-        local = ws.local / "local.toml"
-        local.write_text(
-            local.read_text("utf-8")
-            + '[compile]\nreview = "auto"\n[git]\nmode = "local"\n',
-            "utf-8",
-        )
-        for name in ("AUTHOR", "COMMITTER"):
-            monkeypatch.setenv(f"GIT_{name}_NAME", "t")
-            monkeypatch.setenv(f"GIT_{name}_EMAIL", "t@example.test")
-        monkeypatch.setenv(
-            "FAKE_AGENT_FILES",
-            json.dumps({"proposal/ledger-database.md": self._page(records)}),
-        )
-        outcome = wscli.runners()["compile"](wsp.load(ws.root))
-        assert outcome.status == "ok" and outcome.message.startswith("applied:")
+        self._sources(ws)
         monkeypatch.setenv("FAKE_AGENT_EXIT", "3")
-        _note(ws.root / "ops.md", "Backups run nightly.")
-        _run(capsys, "capture", "ops.md")
-        outcome = wscli.runners()["compile"](wsp.load(ws.root))
+        code, out, _ = _run(capsys, "pull")
+        assert code == 1 and "failed — the agent exited with 3" in out
+        job = agentjob.runs(ws)[0]
+        assert "Status: **failed**" in _run(capsys, "proposals", "show", job.id)[1]
+
+    def test_the_scheduled_runner_reports_what_a_pull_did(
+        self, ws: Workspace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._sources(ws)
+        monkeypatch.setenv("FAKE_AGENT_FILES", _THREAD)
+        outcome = wscli.runners()["pull"](wsp.load(ws.root))
+        assert outcome.status == "ok" and outcome.message.startswith("captured:")
+        monkeypatch.setenv("FAKE_AGENT_EXIT", "3")
+        outcome = wscli.runners()["pull"](wsp.load(ws.root))
         assert outcome.status == "failed" and "exited with 3" in outcome.message
 
-    def test_pull_and_dream_commands(
+    def test_the_pull_command(
         self,
         ws: Workspace,
         capsys: pytest.CaptureFixture[str],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         assert "no [sources.*] configured" in _run(capsys, "pull")[1]
-        assert "nothing to do" in _run(capsys, "dream")[1]
-        assert "nothing to do" in _run(capsys, "dream", "--force")[1]
-        local = ws.local / "local.toml"
-        local.write_text(
-            local.read_text("utf-8") + '[sources.chat]\nkind = "slack"\nscope = "C1"\n',
-            "utf-8",
-        )
-        monkeypatch.setenv(
-            "FAKE_AGENT_FILES",
-            json.dumps(
-                {
-                    "pull/chat/t.json": '[{"user": "a", "text": "SSO by January"}]',
-                    "pull/chat/t.json.envelope.json": '{"external_id": "C1/1.1"}',
-                }
-            ),
-        )
-        code, out, _ = _run(capsys, "pull", "chat")
+        self._sources(ws)
+        code, out, _ = _run(capsys, "pull", "--plan-only")
+        assert code == 0 and "planned" in out
+        monkeypatch.setenv("FAKE_AGENT_FILES", _THREAD)
+        code, out, err = _run(capsys, "pull", "chat")
         assert code == 0 and "captured — chat: 1 captured" in out
+        assert "loose.txt" in err  # what was set aside is said
         code, out, _ = _run(capsys, "pull", "mail")
         assert code == 0 and "no source named 'mail'" in out
+
+    def test_what_a_retired_job_left_is_shown_and_never_acted_on(
+        self, ws: Workspace, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        job = ws.dreams / "20261201T000000Z-compile"
+        job.mkdir(parents=True)
+        (job / "status.json").write_text(
+            json.dumps({"kind": "compile", "status": "proposed"}), "utf-8"
+        )
+        assert f"{job.name}  proposed" in _run(capsys, "proposals", "list")[1]
+        assert _run(capsys, "proposals", "show", job.name)[1] == (
+            f"{job.name}: proposed\n"
+        )
+        for action in ("apply", "reject", "undo"):
+            code, _, err = _run(capsys, "proposals", action, job.name)
+            assert code == 1 and "compile and dream jobs were removed" in err
+        assert agentjob.load(ws, job.name).status == "proposed"
+        code, _, err = _run(capsys, "jobs", "run", "compile")
+        assert code == 2 and "removed in this version" in err
+        for gone in wsp.RETIRED_JOB_KINDS:  # the commands went with the jobs
+            with pytest.raises(SystemExit):
+                main([gone])
 
 
 class TestGuards:
@@ -811,14 +658,14 @@ class TestGuards:
     ) -> None:
         _note(ws.root / "a.md", "We chose Postgres.")
         _run(capsys, "capture", "a.md")
-        monkeypatch.setenv("BRAINKIT_AGENT_JOB", "20261130T000000Z-compile")
+        monkeypatch.setenv("BRAINKIT_AGENT_JOB", "20261130T000000Z-pull")
         assert _run(capsys, "search", "postgres")[0] == 0
         for argv in (
             ["capture", "a.md"],
             ["normalize"],
             ["rebuild"],
             ["sync"],
-            ["init"],
+            ["setup"],
         ):
             code, _, err = _run(capsys, *argv)
             assert code == 2 and "not available inside an agent job" in err
@@ -853,7 +700,7 @@ class TestLanesAndReports:
     ) -> None:
         local = ws.local / "local.toml"
         local.write_text(
-            local.read_text("utf-8") + '[jobs.compile]\nenabled = true\nevery = "1h"\n',
+            local.read_text("utf-8") + '[jobs.pull]\nenabled = true\nevery = "1h"\n',
             "utf-8",
         )
         started: list[tuple[list[str], dict[str, object]]] = []
@@ -863,9 +710,7 @@ class TestLanesAndReports:
         )
         code, out, _ = _run(capsys, "jobs", "tick")
         assert (
-            code == 0
-            and "sync: ok" in out
-            and "compile" not in out.split("slow lane")[0]
+            code == 0 and "sync: ok" in out and "pull:" not in out.split("slow lane")[0]
         )
         assert "slow lane: started in the background" in out
         ((argv, kwargs),) = started
@@ -885,7 +730,7 @@ class TestLanesAndReports:
         code, out, _ = _run(capsys, "jobs", "tick", "--lane", "slow")
         assert (
             code == 0
-            and out.strip() == "compile: skipped no new records since the last compile"
+            and out.strip() == "pull: skipped no [sources.*] configured in the profile"
         )
         assert len(started) == 1
         assert _run(capsys, "jobs", "tick", "--lane", "both")[0] == 0
@@ -904,20 +749,6 @@ class TestLanesAndReports:
         assert (
             "1 inbox batch(es) confirmed by the writer" in out and "git: abc1234" in out
         )
-
-    def test_resume_on_a_mirror_after_a_good_sync(
-        self,
-        ws: Workspace,
-        capsys: pytest.CaptureFixture[str],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _mirror(ws, monkeypatch)
-        monkeypatch.setattr(
-            "brainkit.wscli.sync.sync",
-            lambda ws: sync.SyncReport(role="mirror", pulled=True),
-        )
-        code, _, err = _run(capsys, "session", "resume", "--print")
-        assert code == 1 and "not synced first" not in err
 
     def test_status_shows_a_failing_job(
         self, ws: Workspace, capsys: pytest.CaptureFixture[str]
@@ -938,23 +769,3 @@ class TestLanesAndReports:
         )
         _, out, _ = _run(capsys, "jobs", "status")
         assert "3 failure(s): peer said no" in out
-
-    def test_reject_a_proposal_from_the_command_line(
-        self,
-        ws: Workspace,
-        capsys: pytest.CaptureFixture[str],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _note(ws.root / "kickoff.md", "The ledger uses Postgres 16.")
-        _note(ws.root / "review.md", "Postgres 16 was approved by security.")
-        _run(capsys, "capture", "kickoff.md", "review.md")
-        derived = [bronze.record_slug("file", n) for n in ("kickoff.md", "review.md")]
-        page = (
-            '---\ntitle: "L"\ntype: "subject"\n'
-            f"derived_from: {json.dumps(derived)}\n---\n\nThe ledger uses Postgres 16.\n"
-        )
-        monkeypatch.setenv("FAKE_AGENT_FILES", json.dumps({"proposal/ledger.md": page}))
-        assert _run(capsys, "compile")[0] == 0
-        job = agentjob.runs(ws)[0]
-        code, out, _ = _run(capsys, "proposals", "reject", job.id)
-        assert code == 1 and "rejected by the owner" in out

@@ -1,4 +1,4 @@
-"""The drop folder: a file put in <workspace>/drop/ becomes a private record."""
+"""The drop folder: a file put in <workspace>/drop/ becomes a record."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from test_brain import make_project
 
-from brainkit import bronze, curate, drop
+from brainkit import bronze, curate, drop, privacy, questions
 from brainkit import workspace as wsp
 from brainkit.brain import search
 from brainkit.cli import main
@@ -71,44 +71,81 @@ class TestScan:
         drop.scan(ws)
         assert "/drop/\n" in ignore.read_text("utf-8")
 
-    def test_a_folder_named_after_a_label_sets_it_and_the_owner_overrides_it(
-        self, ws: Workspace
+    def test_only_a_private_folder_labels_and_the_owner_overrides_it(
+        self, tmp_path: Path
     ) -> None:
-        path = put(ws, "public/press.md")
-        put(ws, "notes/public/x.md")  # only a TOP-level folder is a label
+        made, _ = wsp.init(tmp_path / "plain", name="plain")  # public by default
+        drop.ensure(made)
+        ws = wsp.load(made.root)
+        path = put(ws, "press.md")
+        put(ws, "private/deal.md")
+        put(ws, "notes/private/x.md")  # only a TOP-level folder is a label
+        put(ws, "public/y.md")  # ... and only a private one: this is judged
         drop.scan(ws, now=LATER)
         labels = {i.latest.external_id: i.latest.sensitivity for i in bronze.items(ws)}
         assert labels == {
-            "testbox/public/press.md": "public",
-            "testbox/notes/public/x.md": "restricted",
+            "testbox/press.md": "public",
+            "testbox/private/deal.md": "private",
+            "testbox/notes/private/x.md": "public",
+            "testbox/public/y.md": "public",
         }
         # The owner makes it private; a later edit of the file keeps that.
-        slug = bronze.record_slug("drop", "testbox/public/press.md")
+        slug = bronze.record_slug("drop", "testbox/press.md")
         bronze.normalize(ws)
-        curate.label(ws, slug, "restricted")
+        curate.label(ws, slug, "private")
         path.write_text("Press note, second draft.\n", "utf-8")
-        assert drop.scan(ws, now=LATER).captured == ["public/press.md"]
+        assert drop.scan(ws, now=LATER).captured == ["press.md"]
         (item,) = [i for i in bronze.items(ws) if "press" in i.latest.external_id]
-        assert item.latest.sensitivity == "restricted" and len(item.revisions) == 3
+        assert item.latest.sensitivity == "private" and len(item.revisions) == 3
+
+    def test_a_public_file_edited_to_say_something_private_is_judged_again(
+        self, tmp_path: Path
+    ) -> None:
+        made, _ = wsp.init(tmp_path / "plain", name="plain")
+        drop.ensure(made)
+        with (made.root / "brainkit.toml").open("a", encoding="utf-8") as handle:
+            handle.write('\n[privacy]\nterms = ["Project Heron"]\n')
+        ws = wsp.load(made.root)
+        path = put(ws, "notes.md", "Nothing special here.\n")
+        memo = put(ws, "memo.md", "An ordinary memo.\n")
+        drop.scan(ws, now=LATER)
+        assert {i.latest.sensitivity for i in bronze.items(ws)} == {"public"}
+        path.write_text("Project Heron slips to June.\n", "utf-8")
+        memo.write_text("STRICTLY CONFIDENTIAL. The margin is 41%.\n", "utf-8")
+        drop.scan(ws, now=LATER)
+        labels = {i.latest.external_id: i.latest.sensitivity for i in bronze.items(ws)}
+        assert labels == {"testbox/notes.md": "private", "testbox/memo.md": "private"}
+        (asked,) = questions.waiting(ws)  # (the guess is asked about; the term is not)
+        assert asked.subject == bronze.record_slug("drop", "testbox/memo.md")
+        # The owner says the memo is public after all; the same file stays so.
+        bronze.normalize(ws)
+        curate.label(ws, asked.subject, "public")
+        (ws.local / "drop.json").unlink()  # (a machine that forgot what it took)
+        drop.scan(ws, now=LATER)
+        labels = {i.latest.external_id: i.latest.sensitivity for i in bronze.items(ws)}
+        assert labels["testbox/memo.md"] == "public"
 
     def test_a_machine_that_has_not_heard_cannot_undo_the_owners_label(
         self, ws: Workspace, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        (ws.local / "local.toml").unlink()  # (a brain that is public by default)
         monkeypatch.setenv("BRAINKIT_MACHINE", "laptop")
         laptop = wsp.load(ws.root)
-        path = put(laptop, "public/plan.md")
+        path = put(laptop, "plan.md")
         drop.scan(laptop, now=LATER)
         monkeypatch.setenv("BRAINKIT_MACHINE", "testbox")
         writer = wsp.load(ws.root)
         bronze.admit(writer)
         bronze.normalize(writer)
-        slug = bronze.record_slug("drop", "laptop/public/plan.md")
+        slug = bronze.record_slug("drop", "laptop/plan.md")
         curate.label(writer, slug, "restricted")
         # The laptop edits the file before it has synced: its copy still says public.
         monkeypatch.setenv("BRAINKIT_MACHINE", "laptop")
-        monkeypatch.setattr(drop, "sensitivity", lambda _ws, _rel="": "public")
+        monkeypatch.setattr(
+            drop, "decide", lambda *_a, **_k: privacy.Decision("public")
+        )
         path.write_text("The plan, second draft.\n", "utf-8")
-        assert drop.scan(wsp.load(ws.root), now=LATER).captured == ["public/plan.md"]
+        assert drop.scan(wsp.load(ws.root), now=LATER).captured == ["plan.md"]
         monkeypatch.setenv("BRAINKIT_MACHINE", "testbox")
         bronze.admit(writer)
         (item,) = bronze.items(writer)
@@ -198,11 +235,13 @@ class TestScan:
         (skipped,) = drop.scan(ws, now=LATER).skipped
         assert skipped == f"{pack.name}/: holds a symbolic link"
         (pack / "alias").unlink()
-        # With no label for new material a run's notes would be public.
+        # A brain that keeps nothing private as a whole takes the run as it is:
+        # public, like everything else nobody said otherwise about.
         (ws.local / "local.toml").unlink()
-        (skipped,) = drop.scan(wsp.load(ws.root), now=LATER).skipped
-        assert "no label for new material" in skipped
-        assert not (ws.raw / "research").exists()
+        report = drop.scan(wsp.load(ws.root), now=LATER)
+        assert report.packs == [f"{pack.name}/"] and not report.skipped
+        (hit, *_) = search(ws.bundle, "agents runtime safety")
+        assert not privacy.is_private(hit.sensitivity)
 
     def test_another_run_under_a_name_the_brain_holds_is_not_counted_as_taken(
         self, ws: Workspace
@@ -301,3 +340,121 @@ class TestCommandAndJob:
     def test_a_bad_label_is_a_profile_problem(self, ws: Workspace) -> None:
         (ws.local / "local.toml").write_text('[intake]\nsensitivity = "secret"\n')
         assert any("[intake] sensitivity" in p for p in wsp.load(ws.root).problems())
+
+
+class TestWatch:
+    """A folder elsewhere on the machine, watched like the drop folder."""
+
+    @pytest.fixture
+    def plain(self, tmp_path: Path) -> Workspace:
+        workspace, _ = wsp.init(tmp_path / "plain", name="acme")
+        return wsp.load(workspace.root)
+
+    def cli(
+        self, capsys: pytest.CaptureFixture[str], ws: Workspace, *argv: str
+    ) -> tuple[int, str, str]:
+        code = main(["--workspace", str(ws.root), *argv])
+        out = capsys.readouterr()
+        return code, out.out, out.err
+
+    def test_a_new_folder_is_private_until_the_owner_has_said(
+        self, plain: Workspace, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        drive = tmp_path / "My Drive" / "Acme"
+        (drive / "notes").mkdir(parents=True)
+        (drive / "notes" / "kickoff.md").write_text("Frankfurt is the region.\n")
+        (drive / ".hidden.md").write_text("not taken\n")
+        (drive / "id_rsa").write_text("not taken either\n")
+        code, out, _ = self.cli(capsys, plain, "watch", "add", str(drive))
+        assert code == 0 and "watching " in out and "as 'acme'" in out
+        # One question, once, with what is in force meanwhile.
+        assert "ask: Is everything from the watched folder 'acme'" in out
+        assert "until answered: private, with no use note" in out
+        ws = wsp.load(plain.root)
+        (asked,) = questions.waiting(ws)
+        assert asked.kind == "source" and asked.subject == "acme"
+        (seen,) = drop.scan_watched(ws, now=LATER)
+        assert seen[1].captured == ["notes/kickoff.md"]
+        (item,) = bronze.items(ws)
+        assert (item.channel, item.latest.external_id) == ("acme", "notes/kickoff.md")
+        assert privacy.is_private(item.latest.sensitivity)
+        assert item.latest.scope_reason == bronze.WATCHED
+        assert len(questions.waiting(ws)) == 1  # (asked once)
+        assert not drop.scan_watched(ws, now=LATER)[0][1].changed
+        # The answer is the source's from then on; what came before keeps its label.
+        code, out, _ = self.cli(capsys, ws, "answer", asked.id, "public")
+        assert code == 0 and not questions.waiting(ws)
+        ws = wsp.load(plain.root)
+        (drive / "plan.md").write_text("We ship SSO in May.\n")
+        drop.scan_watched(ws, now=LATER)
+        labels = {i.latest.external_id: i.latest.sensitivity for i in bronze.items(ws)}
+        assert labels["plan.md"] == "public"
+        assert privacy.is_private(labels["notes/kickoff.md"])
+        # ... and a file in a public folder is still judged by what it says.
+        (drive / "memo.md").write_text("Strictly confidential. Margin is 41%.\n")
+        drop.scan_watched(ws, now=LATER)
+        (about,) = questions.waiting(ws)
+        assert about.kind == "privacy" and "in the watched folder acme" in about.text
+
+    def test_a_use_note_holds_for_everything_from_it(
+        self, plain: Workspace, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        drive = tmp_path / "client"
+        drive.mkdir()
+        (drive / "a.md").write_text("The renewal is in May.\n")
+        note = "decisions and dates; no names, no quotes"
+        argv = ("watch", "add", str(drive), "--name", "client-x", "--use", note)
+        code, out, _ = self.cli(capsys, plain, *argv)
+        assert code == 0 and f"private (use: {note})" in out and "ask:" not in out
+        ws = wsp.load(plain.root)
+        assert not questions.waiting(ws)
+        code, out, _ = self.cli(capsys, ws, "watch", "scan")
+        assert "client-x: 0 captured, 1 still arriving" in out  # (just written)
+        drop.scan_watched(ws, now=LATER)
+        (item,) = bronze.items(ws)
+        assert (item.latest.sensitivity, item.latest.use) == ("private", note)
+        code, out, _ = self.cli(capsys, ws, "watch")
+        assert "client-x" in out and "private" in out and f"use: {note}" in out
+        # Said otherwise later: from now on.
+        code, out, _ = self.cli(capsys, ws, "watch", "set", "client-x", "public")
+        assert code == 0 and "is public from now on" in out
+        ws = wsp.load(plain.root)
+        (source,) = drop.watched(ws)
+        assert privacy.source_rule(source.rule) == ("public", "")
+
+    def test_what_cannot_be_watched(
+        self, plain: Workspace, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, _, err = self.cli(capsys, plain, "watch", "add", str(tmp_path / "gone"))
+        assert code == 1 and "is not a folder" in err
+        drive = tmp_path / "docs"
+        drive.mkdir()
+        assert self.cli(capsys, plain, "watch", "add", str(drive))[0] == 0
+        code, _, err = self.cli(capsys, plain, "watch", "add", str(drive))
+        assert code == 1 and "already there" in err
+        argv = ("watch", "add", str(drive), "--name", "x", "--private", "--public")
+        assert self.cli(capsys, plain, *argv)[0] == 2
+        again = ("watch", "set", "docs", "public", "--use", "anything")
+        code, _, err = self.cli(capsys, plain, *again)
+        assert code == 2 and "--use is for a private folder" in err
+        code, _, err = self.cli(capsys, plain, "watch", "set", "nope")
+        assert code == 1 and "no watched folder named 'nope'" in err
+        # A folder that is away (a drive that is offline) is said, not fatal.
+        drive.rmdir()
+        ws = wsp.load(plain.root)
+        ((_, report),) = drop.scan_watched(ws, now=LATER)
+        assert "not a folder on this machine" in report.skipped[0]
+        code, out, _ = self.cli(capsys, wsp.load(plain.root), "watch", "scan", "docs")
+        assert code == 0 and "docs: 0 captured, 1 left out" in out
+        # A table that cannot be right is a problem the profile check names.
+        local = plain.local / "local.toml"
+        local.write_text('[watch.drop]\npath = 3\nprivacy = "secret"\nuse = 1\n')
+        bad = wsp.load(plain.root).problems()
+        assert len([p for p in bad if p.startswith("[watch.drop]")]) == 4
+
+    def test_none_is_watched(
+        self, plain: Workspace, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        assert "No folder is watched" in self.cli(capsys, plain, "watch")[1]
+        assert "no folder is watched" in self.cli(capsys, plain, "watch", "scan")[1]
+        assert drop.scan_watched(plain) == []

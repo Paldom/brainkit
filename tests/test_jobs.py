@@ -90,7 +90,7 @@ def _every(text: str) -> Job:
 
 
 def _at(text: str) -> Job:
-    return Job("j", "dream", None, wsp.clock_minutes(text), "all", True)
+    return Job("j", "pull", None, wsp.clock_minutes(text), "all", True)
 
 
 def _started(when: datetime, failures: int = 0) -> dict[str, object]:
@@ -108,8 +108,6 @@ def test_configured_reads_the_built_in_table_in_order(ws: Workspace) -> None:
         "links",
         "normalize",
         "pull",
-        "compile",
-        "dream",
         "research",
         "update",
         "refresh",
@@ -120,8 +118,6 @@ def test_configured_reads_the_built_in_table_in_order(ws: Workspace) -> None:
     assert by_name["pull"] == Job("pull", "pull", None, 18 * 60, "writer", False)
     assert {job.name for job in found if job.lane == "slow"} == {
         "pull",
-        "compile",
-        "dream",
         "research",
         "update",
         "refresh",
@@ -133,14 +129,14 @@ def test_configured_defaults_and_custom_jobs(ws: Workspace) -> None:
     ws = _configure(
         ws,
         '[jobs.fast-sync]\nrun = "sync"\nevery = "90s"\n'
-        '[jobs.nightly]\nrun = "dream"\nat = "3:30"\n'
+        '[jobs.nightly]\nrun = "research"\nat = "3:30"\n'
         '[jobs.sessions]\nenabled = "yes"\n'
         '[jobs.teleport]\nevery = "1h"\non = "testbox"\n',
     )
     by_name = {job.name: job for job in jobs.configured(ws)}
     # `enabled` defaults to true, and `on` to where the kind belongs.
     assert by_name["fast-sync"] == Job("fast-sync", "sync", 90, None, "all", True)
-    assert by_name["nightly"] == Job("nightly", "dream", None, 210, "writer", True)
+    assert by_name["nightly"] == Job("nightly", "research", None, 210, "writer", True)
     # `run` defaults to the table name, whatever it is.
     assert by_name["teleport"].kind == "teleport"
     assert by_name["teleport"].on == "testbox"
@@ -169,8 +165,6 @@ def test_configured_leaves_out_what_problems_rejects(ws: Workspace) -> None:
         "links",
         "normalize",
         "pull",
-        "compile",
-        "dream",
         "research",
         "update",
         "refresh",
@@ -366,9 +360,11 @@ def test_tick_names_the_outcome_after_the_job_not_the_kind(ws: Workspace) -> Non
 
 
 def test_tick_runs_the_fast_lane_before_the_slow_one(ws: Workspace) -> None:
-    ws = _configure(ws, "[jobs.pull]\nenabled = true\n[jobs.dream]\nenabled = true\n")
+    ws = _configure(
+        ws, "[jobs.pull]\nenabled = true\n[jobs.research]\nenabled = true\n"
+    )
     calls: list[str] = []
-    # 18:30: pull's slot has passed; dream (02:00) and doctor (08:00) too.
+    # 18:30: pull's slot has passed; research (05:00) and doctor (08:00) too.
     outcomes = jobs.tick(ws, _runners(calls), now=NOON.replace(hour=18, minute=30))
     assert calls == [
         "sync",
@@ -377,19 +373,19 @@ def test_tick_runs_the_fast_lane_before_the_slow_one(ws: Workspace) -> None:
         "normalize",
         "doctor",
         "pull",
-        "dream",
+        "research",
     ]
     assert _names(outcomes) == calls
 
 
 def test_tick_passes_over_a_busy_lane_silently(ws: Workspace) -> None:
-    ws = _configure(ws, "[jobs.dream]\nenabled = true\n")
+    ws = _configure(ws, "[jobs.research]\nenabled = true\n")
     calls: list[str] = []
     with _held(ws, "slow"):  # an agent job from an earlier tick is still running
         assert _names(jobs.tick(ws, _runners(calls), now=NOON)) == DUE_AT_NOON
-    assert "dream" not in _state(ws)
+    assert "research" not in _state(ws)
     with _held(ws, "fast"):
-        assert _names(jobs.tick(ws, _runners(calls), now=NOON + MINUTE)) == ["dream"]
+        assert _names(jobs.tick(ws, _runners(calls), now=NOON + MINUTE)) == ["research"]
     with _held(ws, "fast"), _held(ws, "slow"):
         assert jobs.tick(ws, _runners(calls), now=NOON + 20 * MINUTE) == []
     # Nothing was lost: the lanes are free again and the due jobs run.
@@ -532,23 +528,47 @@ def test_writer_jobs_do_not_run_on_a_mirror(tmp_path: Path) -> None:
     )
     mirror = _configure(
         mirror,
-        "[jobs.dream]\nenabled = true\n"
+        "[jobs.research]\nenabled = true\n"
         '[jobs.mine]\nrun = "sync"\nevery = "1m"\non = "testbox"\n'
         '[jobs.theirs]\nrun = "sync"\nevery = "1m"\non = "hub"\n',
     )
     calls: list[str] = []
     outcomes = jobs.tick(mirror, _runners(calls), now=NOON)
     assert _names(outcomes) == ["sync", "sessions", "links", "doctor", "mine"]
-    assert "normalize" not in calls and "dream" not in calls
+    assert "normalize" not in calls and "research" not in calls
 
 
 def test_a_disabled_job_does_not_run(ws: Workspace) -> None:
     calls: list[str] = []
     late = NOON.replace(hour=23, minute=30)  # every slot of the day has passed
     assert _names(jobs.tick(ws, _runners(calls), now=late)) == DUE_AT_NOON
-    ws = _configure(ws, "[jobs.sync]\nenabled = false\n[jobs.dream]\nenabled = true\n")
+    ws = _configure(
+        ws, "[jobs.sync]\nenabled = false\n[jobs.research]\nenabled = true\n"
+    )
     outcomes = jobs.tick(ws, _runners(calls), now=late + 20 * MINUTE)
-    assert _names(outcomes) == ["sessions", "links", "normalize", "dream"]
+    assert _names(outcomes) == ["sessions", "links", "normalize", "research"]
+
+
+def test_jobs_of_a_retired_kind_never_run(ws: Workspace) -> None:
+    # What a profile written by an older brainkit may still say.
+    ws = _configure(
+        ws,
+        "[jobs.compile]\nenabled = true\n"
+        '[jobs.dream]\nenabled = true\nat = "02:00"\n'
+        '[jobs.nightly]\nrun = "dream"\nevery = "1h"\n',
+    )
+    assert ws.problems() == []
+    retired = {"compile", "dream", "nightly"}
+    assert not retired & {job.name for job in jobs.configured(ws)}
+    assert not retired & {str(row["name"]) for row in jobs.status(ws)}
+    calls: list[str] = []
+    late = NOON.replace(hour=23, minute=30)  # every slot of the day has passed
+    assert not jobs.pending(ws, "slow", now=late)  # no agent lane is started
+    assert _names(jobs.tick(ws, _runners(calls), now=late)) == DUE_AT_NOON
+    for name in sorted(retired):
+        with pytest.raises(ConfigError, match="removed in this version"):
+            jobs.run_one(ws, name, _runners(calls))
+    assert calls == DUE_AT_NOON
 
 
 def test_tick_defaults_to_the_local_time(ws: Workspace) -> None:
@@ -568,20 +588,20 @@ def test_state_survives_damage_and_another_lanes_writes(ws: Workspace) -> None:
     for damaged in ("not json", "[1, 2]", "\xff\xfe"):
         path.write_text(damaged, encoding="latin-1")
         assert jobs.read_state(ws) == {}
-    path.write_text('{"sync": "x", "dream": {"failures": 2}}', encoding="utf-8")
-    assert jobs.read_state(ws) == {"dream": {"failures": 2}}
+    path.write_text('{"sync": "x", "pull": {"failures": 2}}', encoding="utf-8")
+    assert jobs.read_state(ws) == {"pull": {"failures": 2}}
 
     def sync(ws: Workspace) -> Outcome:
         # The other lane's process finishes a job while this one runs.
         state = jobs.read_state(ws)
-        state["dream"] = {"failures": 3}
+        state["pull"] = {"failures": 3}
         path.write_text(json.dumps(state), encoding="utf-8")
         return Outcome("sync", "ok", "x" * 2000)
 
     outcomes = jobs.tick(ws, {"sync": sync}, now=NOON)
     assert outcomes == [Outcome("sync", "ok", "x" * 2000)]
     state = _state(ws)
-    assert state["dream"] == {"failures": 3}
+    assert state["pull"] == {"failures": 3}
     assert state["sync"]["message"] == "x" * 500  # the state file stays small
 
 
@@ -596,9 +616,9 @@ def test_run_one_ignores_the_schedule_and_enabled(ws: Workspace) -> None:
         "sync", "ok", "sync ran"
     )
     # Disabled, and hours before its slot: asked for by name, it runs.
-    assert jobs.run_one(ws, "dream", _runners(calls)).status == "ok"
-    assert calls == ["sync", "dream"]
-    assert _state(ws)["dream"]["status"] == "ok"
+    assert jobs.run_one(ws, "pull", _runners(calls)).status == "ok"
+    assert calls == ["sync", "pull"]
+    assert _state(ws)["pull"]["status"] == "ok"
     with pytest.raises(ConfigError, match=r"unknown job 'nope'.*sync, sessions"):
         jobs.run_one(ws, "nope", _runners(calls))
 
@@ -612,13 +632,13 @@ def test_run_one_reports_no_jobs_at_all(ws: Workspace) -> None:
 def test_run_one_skips_when_the_lane_is_busy(ws: Workspace) -> None:
     calls: list[str] = []
     with _held(ws, "slow"):
-        outcome = jobs.run_one(ws, "dream", _runners(calls))
+        outcome = jobs.run_one(ws, "pull", _runners(calls))
         assert jobs.run_one(ws, "sync", _runners(calls)).status == "ok"  # other lane
     assert outcome == Outcome(
-        "dream", "skipped", "the slow lane is busy: another job is still running"
+        "pull", "skipped", "the slow lane is busy: another job is still running"
     )
     assert calls == ["sync"]
-    assert "dream" not in _state(ws)
+    assert "pull" not in _state(ws)
 
 
 def test_run_one_stays_off_a_machine_the_job_is_not_for(tmp_path: Path) -> None:
@@ -666,11 +686,11 @@ def test_status_lists_every_job_with_its_last_run(ws: Workspace) -> None:
         "message": "no route to host",
     }
     assert rows["doctor"]["last_ok"] == "2026-11-30T12:00:00+01:00"
-    assert rows["dream"] == {
-        "name": "dream",
-        "kind": "dream",
+    assert rows["research"] == {
+        "name": "research",
+        "kind": "research",
         "lane": "slow",
-        "schedule": "at 02:00",
+        "schedule": "at 05:00",
         "on": "writer",
         "enabled": False,
         "eligible": False,
@@ -994,7 +1014,7 @@ def test_a_tick_can_serve_one_lane_and_pending_says_what_waits(
 ) -> None:
     ws, _ = wsp.init(tmp_path / "ws")
     (ws.local / "local.toml").write_text(
-        '[jobs.compile]\nenabled = true\nevery = "1h"\n', encoding="utf-8"
+        '[jobs.pull]\nenabled = true\nevery = "1h"\n', encoding="utf-8"
     )
     ws = wsp.load(ws.root)
     ran: list[str] = []
@@ -1009,10 +1029,10 @@ def test_a_tick_can_serve_one_lane_and_pending_says_what_waits(
     table = {kind: runner(kind) for kind in wsp.JOB_KINDS}
     assert jobs.pending(ws, "slow") and jobs.pending(ws, "fast")
     fast = jobs.tick(ws, table, lanes=("fast",))
-    assert "compile" not in ran and {o.job for o in fast} >= {"sync", "sessions"}
+    assert "pull" not in ran and {o.job for o in fast} >= {"sync", "sessions"}
     assert jobs.pending(ws, "slow") and not jobs.pending(ws, "fast")
     slow = jobs.tick(ws, table, lanes=("slow",))
-    assert [o.job for o in slow] == ["compile"]
+    assert [o.job for o in slow] == ["pull"]
     assert not jobs.pending(ws, "slow")
 
 

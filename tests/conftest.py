@@ -36,6 +36,8 @@ def _isolated_machine(
         "BRAINKIT_CONFIG_DIR", str(tmp_path_factory.mktemp("brainkit-config"))
     )
     monkeypatch.setenv("BRAINKIT_MACHINE", "testbox")
+    # (Nor the developer's own Codex sessions.)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path_factory.mktemp("codex-home")))
     monkeypatch.delenv("BRAINKIT_WORKSPACE", raising=False)
     # (An agent harness running the tests names its own project here.)
     monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)

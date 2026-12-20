@@ -162,14 +162,19 @@ class TestLevels:
         assert not first.topic_note.exists()  # no duplicate of the same run
         assert len(notes_in(brain / "notes" / "domains")) == 1
 
-    def test_every_level_gets_its_own_index(self, tmp_path: Path) -> None:
-        """OKF §8 progressive disclosure: a listing at each level."""
+    def test_no_level_keeps_a_flat_listing(self, tmp_path: Path) -> None:
+        """Below the top the map is walked (`brainkit map`), not read from a
+        file: a listing an older version wrote is removed, a file someone
+        else put there is not."""
         brain = tmp_path / "brain"
         ingest_research_project(boosted(tmp_path), brain)
-        for level in ("domains", "topics", "sources"):
-            index = brain / "notes" / level / "index.md"
-            assert index.is_file(), level
-            assert not index.read_text().startswith("---")  # §8: no frontmatter
+        sources = brain / "notes" / "sources" / "index.md"
+        topics = brain / "notes" / "topics" / "index.md"
+        assert not sources.exists() and not topics.exists()
+        sources.write_text("# Sources index\n\n3 notes.\n\n* [a](a.md)\n", "utf-8")
+        topics.write_text("# My own reading list\n", "utf-8")
+        build_index(brain)
+        assert not sources.exists() and topics.is_file()
 
     def test_root_index_is_a_map_not_a_listing(self, tmp_path: Path) -> None:
         brain = tmp_path / "brain"
@@ -177,9 +182,9 @@ class TestLevels:
         index = (brain / "index.md").read_text(encoding="utf-8")
         assert 'okf_version: "0.2"' in index  # OKF §12
         assert "## Domains" in index and "## Topics" in index
-        # the bulk levels are linked, never inlined
+        # the bulk levels are counted, never inlined
         assert "https://a.test/1" not in index
-        assert "notes/sources/index.md" in index
+        assert "`notes/sources/` — 3 notes" in index and "brainkit map" in index
 
     def test_index_links_resolve_from_the_file_that_holds_them(
         self, tmp_path: Path
@@ -618,12 +623,12 @@ class TestContext:
         assert "> here" in out  # the descent path
         assert "Coverage:" in out
 
-    def test_cli_context_exits_nonzero_without_hits(
+    def test_cli_context_without_hits_is_an_answer_not_a_failure(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         brain = tmp_path / "brain"
         ingest_research_project(boosted(tmp_path), brain)
-        assert main(["--brain", str(brain), "context", "zzzqqq"]) == 1
+        assert main(["--brain", str(brain), "context", "zzzqqq"]) == 0
         assert "no note in this brain contains" in capsys.readouterr().out
 
 

@@ -3,8 +3,7 @@
 It is what an agent runs when its owner says "set up a brain for this project".
 It composes what the other modules already do and is safe to run again:
 
-1. a workspace beside the code (``~/brains/<name>``), never inside a repository,
-   with new material private until someone relabels it;
+1. a workspace beside the code (``~/brains/<name>``), never inside a repository;
 2. the repository mapped to it on this machine, so every command and every
    agent session started in the repository finds the brain by itself;
 3. a ``drop/`` folder;
@@ -28,12 +27,10 @@ from brainkit.workspace import ConfigError, Workspace
 
 HOME_DIRNAME = "brains"
 _POINTER = re.compile(r"brainkit workspace, `([a-z0-9][a-z0-9._-]{0,63})`")
-# What a new workspace gets beyond the built-in defaults: private intake, and
-# pages drafted for the owner to approve (never applied by themselves).
+# What a new workspace gets beyond the built-in defaults: finished agent
+# sessions filed as records.
 _PROFILE: Mapping[str, object] = {
-    "intake": {"sensitivity": "restricted"},
     "sessions": {"records": True},
-    "jobs": {"compile": {"enabled": True}},
 }
 
 
@@ -51,18 +48,23 @@ def append_table(path: Path, header: str, lines: Sequence[str]) -> bool:
     Appending leaves every comment and every other line alone. False, and
     nothing written, when the file already has that table (or keys under it).
     """
-    existing = path.read_text(encoding="utf-8") if path.is_file() else ""
-    node: object = tomllib.loads(existing)
-    for part in header.split("."):
-        node = node.get(part) if isinstance(node, Mapping) else None
-    if node is not None:
-        return False
-    joiner = "" if not existing or existing.endswith("\n\n") else "\n"
-    joiner = "\n\n" if existing and not existing.endswith("\n") else joiner
-    text = f"{existing}{joiner}[{header}]\n" + "".join(f"{line}\n" for line in lines)
-    tomllib.loads(text)  # what we wrote must be what we can read back
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    with workspace._folder_locked(path.parent):
+        raw = path.read_bytes() if path.is_file() else b""
+        existing = raw.decode("utf-8")
+        node: object = tomllib.loads(existing)
+        for part in header.split("."):
+            node = node.get(part) if isinstance(node, Mapping) else None
+        if node is not None:
+            return False
+        joiner = "" if not existing or existing.endswith("\n\n") else "\n"
+        joiner = "\n\n" if existing and not existing.endswith("\n") else joiner
+        text = f"{existing}{joiner}[{header}]\n" + "".join(f"{x}\n" for x in lines)
+        tomllib.loads(text)  # what we wrote must be what we can read back
+        # (Not over a file someone has saved since it was read: a profile
+        # written back as it WAS would undo what they changed, the writer's
+        # name included.)
+        workspace.replace_if_unchanged(path, raw, text.encode("utf-8"))
     return True
 
 
@@ -115,6 +117,15 @@ def _join(
         profile = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise SetupError(f"the profile at {peer} is unreadable: {e}") from e
+    named = profile.get("sync")
+    said = named.get("writer") if isinstance(named, Mapping) else None
+    if not (isinstance(said, str) and said.strip()):
+        # (With no writer written down, each machine would take itself for it.)
+        raise SetupError(
+            f"the profile at {peer} names no writer: on that machine, add "
+            'writer = "<its name>" under [sync] (`brainkit doctor` there says '
+            "its name), then join again"
+        )
     theirs = Workspace(root=root, config=profile, machine="")
     if name and theirs.name != name:
         raise SetupError(f"the workspace at {peer} is {theirs.name!r}, not {name!r}")
@@ -191,6 +202,9 @@ def setup(
     when going on would need a decision only the owner can make.
     """
     home = home or Path.home()
+    # Before anything names this machine: a name taken from the host name
+    # changes when the host name does.
+    pinned = workspace.pin_machine_name()
     if join and not name:
         # The workspace's name is the peer's to say, not this folder's.
         try:
@@ -314,6 +328,11 @@ def setup(
         if ws.is_writer:
             done += _complete_profile(ws)
             ws = workspace.load(root)
+    if pinned:
+        done.append(
+            f"this machine is called {pinned!r} from now on (written to "
+            f"{workspace.config_dir() / workspace.MACHINE_CONFIG_FILENAME})"
+        )
     done += [_map_repo(ws, repo) for repo in found if repo != ws.root]
     ws = workspace.load(root)
     if drop.ensure(ws):
@@ -331,10 +350,6 @@ def _complete_profile(ws: Workspace) -> list[str]:
     done: list[str] = []
     profile = ws.root / workspace.PROFILE_FILENAME
     try:
-        if not ws.text("intake", "sensitivity") and append_table(
-            profile, "intake", ['sensitivity = "restricted"']
-        ):
-            done.append("new material is now private (restricted) until relabelled")
         if not ws.flag("sessions", "records"):
             if append_table(profile, "sessions", ["records = true"]):
                 done.append("finished agent sessions are now filed as records")
@@ -343,10 +358,6 @@ def _complete_profile(ws: Workspace) -> list[str]:
                     "to make finished agent sessions searchable, add `records = "
                     f"true` under [sessions] in {profile.name}"
                 )
-        if not ws.table("jobs", "compile").get("enabled") and append_table(
-            profile, "jobs.compile", ["enabled = true"]
-        ):
-            done.append("page drafting is on: drafts wait for your approval")
     except (
         tomllib.TOMLDecodeError,
         ConfigError,

@@ -4,10 +4,10 @@ A *brain* is a directory of frontmattered markdown notes — portable,
 human-readable, diffable — arranged as a pyramid an agent can descend:
 
     brain/
-    ├── index.md            # the map: domains and topics, nothing bulkier
+    ├── index.md            # the top of the map: domains and topics
     ├── log.md              # date-grouped ingest journal (OKF §9)
     └── notes/
-        ├── index.md at every level below (OKF §8 progressive disclosure)
+        ├── (no listing files below: `brainkit map` walks every level)
         ├── domains/<slug>.md    # L1: one boosted run, over its topics
         ├── topics/<slug>.md     # L2: one research run's own synthesis
         ├── reports/<slug>.md    # L3: one `##` section of a run's analysis
@@ -34,6 +34,7 @@ bundle conformant with the Open Knowledge Format v0.2.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime as dt
 import hashlib
@@ -48,7 +49,7 @@ import time
 import unicodedata
 import urllib.parse
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,15 +65,6 @@ from brainkit import (
     trust,
 )
 from brainkit import _split_key as _split_frontmatter_key
-from brainkit.vectors import (
-    StaticModel,
-    VectorIndex,
-    default_model_dir,
-    load_index,
-    load_index_named,
-    unit_keys,
-)
-from brainkit.vectors import build_index as build_vectors
 
 if TYPE_CHECKING:
     from brainkit.workspace import Workspace
@@ -96,6 +88,15 @@ OKF_VERSION = "0.2"
 # nothing is unrestricted: research from the public web carries no label,
 # captured project context always does.
 SENSITIVITIES = ("public", "client", "internal", "restricted")
+# What the owner and the agent say today: a note is public, or it is private.
+# "private" is as private as the strictest of the older words. Those stay valid
+# wherever they are written (a note, a target's audience, a sub-brain's cap),
+# each as far up the scale as it always was, and nothing stored is rewritten.
+PRIVATE = "private"
+LABELS = (*SENSITIVITIES, PRIVATE)
+# What only the owner says about a note: what may be used from a private one,
+# and that it is gold. Never taken from a document that says it of itself.
+OWNER_FIELDS = ("use", "use_set", "gold")
 
 # OKF §3.1: reserved at every level of the tree, never concept documents.
 RESERVED_FILENAMES = frozenset({INDEX_FILENAME, LOG_FILENAME})
@@ -109,8 +110,8 @@ LEVELS: dict[str, int] = {
     # inform, written by an agent and admitted through ingest-notes.
     "subject": 1,
     "topic": 1,
-    # A run's landscape: the categories of a field, then one page per named
-    # tool or standard that two or more of its sources carry.
+    # Pages an earlier version wrote for a run's landscape (a page per
+    # category and per name). No longer written; read where they still are.
     "category": 2,
     "entity": 2,
     "report": 2,
@@ -129,9 +130,6 @@ _OPTIONAL_LEVELS = {
     "entity": "entities",
     "record": "records",
 }
-# A name earns its own page once this many of the run's sources carry it; a
-# single mention stays a row on its category page.
-_ENTITY_PAGE_MIN_SOURCES = 2
 _ARTIFACTS_LABEL = "Individual artifacts"
 # Note kinds whose BODY brainkit or a human wrote, as opposed to archived
 # third-party content. Only these carry wiki-link edges.
@@ -224,16 +222,6 @@ _ABSTAIN_BELOW = 0.3  # decision 001
 _CITE_PROPAGATION = 0.5  # decision 003
 # A query equal to a note's entire title puts that note first.
 _EXACT_TITLE_FIRST = True  # decision 004
-# Rung 2 (embeddings, optional). Weight of the vector arm in fusion (0 = off),
-# the fusion rule, and the cosine above which a semantic match overrides
-# lexical abstention. See decision 008.
-_VECTOR_WEIGHT = 0.0
-_FUSION = "rrf"
-_VECTOR_RESCUE = 0.0
-# What --vectors turns on: the best dev setting (decision 008). Not the
-# default: it misses the plan's +10 pp paraphrase bar and costs lexical MRR.
-_OPT_IN_WEIGHT = 0.3
-_OPT_IN_RESCUE = 0.35
 # Light English suffix stripping (plural -s/-es/-ies) on ASCII terms. Off:
 # inconclusive on dev (decision 005).
 _STEM = False
@@ -327,6 +315,16 @@ class SearchHit:
     # what to read first, and where in the note it sits.
     section: tuple[str, ...] = ()
     excerpt: str = ""
+    # The sub-brain this hit came from ("" for the brain that was asked). A
+    # score is comparable only between hits of the same brain.
+    brain: str = ""
+    # Its label, and for a private note what the owner said may be used from
+    # it ("" when they said nothing: then it is handled with care).
+    sensitivity: str = ""
+    use: str = ""
+    # Where it stands before any score: 0 gold, 1 a statement the owner kept,
+    # 2 everything else, 3 a note another note replaces.
+    tier: int = 2
 
 
 # Frontmatter values are any JSON value: brainkit's own fields are strings,
@@ -454,23 +452,41 @@ def _owning_workspace(brain_dir: Path) -> Workspace | None:
     return workspace.for_bundle(brain_dir)
 
 
-def _refuse_mirror(brain_dir: Path) -> None:
-    """Refuse to write a bundle another machine owns.
+def _hold_role(brain_dir: Path, held: contextlib.ExitStack) -> None:
+    """Refuse to write a bundle another machine owns, and keep the writer role
+    where it is for as long as ``held`` is open.
 
     A workspace names ONE writer; every other machine receives the bundle by
     sync, as an exact mirror. A write made here would be invisible to the
     writer and erased by the next pull, so it is refused at the one place
     every write passes through — the CLI, researchkit and any other caller
-    of this library alike. A bare bundle (no workspace above it) is untouched.
+    of this library alike. The role is asked of the profile as it is now, with
+    the role lock in hand, so it cannot move to another machine while the
+    write is under way (see :mod:`brainkit.machines`). A bare bundle (no
+    workspace above it) is untouched.
     """
+    from brainkit import workspace
+
     ws = _owning_workspace(brain_dir)
-    if ws is not None and not ws.is_writer:
-        raise NotWriterError(
-            f"{brain_dir} is written by {ws.writer!r}; this machine "
-            f"({ws.machine!r}) is a mirror. Run this on the writer, or use "
-            "`brainkit ingest-notes` / `brainkit capture` here, which hand "
-            "the change to the writer."
+    if ws is None:
+        return
+    if held.enter_context(workspace.writing(ws)):
+        return
+    held.close()
+    clash = workspace.role_conflict(ws.root)
+    if clash:
+        raise NotWriterError(str(clash["text"]))
+    if ws.is_writer:
+        raise WriterBusyError(
+            f"the writer role of {ws.name} is changing hands on this machine; "
+            "try again in a moment"
         )
+    raise NotWriterError(
+        f"{brain_dir} is written by {ws.writer!r}; this machine "
+        f"({ws.machine!r}) is a mirror. Run this on the writer, or use "
+        "`brainkit ingest-notes` / `brainkit capture` here, which hand "
+        "the change to the writer."
+    )
 
 
 _HELD_LOCKS: set[Path] = set()
@@ -506,7 +522,6 @@ def _check_layout(brain_dir: Path) -> None:
         Path(".brainkit"),
         Path(".brainkit") / "lock",
         Path(".brainkit") / ".gitignore",
-        Path(".brainkit") / "vectors",
         Path(NOTES_DIRNAME),
         *(Path(NOTES_DIRNAME) / d for d in _LEVEL_DIRNAME.values()),
     ):
@@ -631,8 +646,8 @@ def _writer_lock(brain_dir: Path, *, local_only: bool = False) -> Iterator[None]
     """Single-writer lock: an OS file lock on ``<brain>/.brainkit/lock``.
 
     ``local_only`` is for work that touches nothing but this machine's own
-    projections under ``.brainkit/`` (the token cache, vectors): a mirror may
-    rebuild those, though it may not write a note.
+    projections under ``.brainkit/`` (the token cache): a mirror may rebuild
+    those, though it may not write a note.
 
     Two agents ingesting into one brain at once would interleave
     read-modify-write cycles on shared source notes and silently drop one
@@ -657,70 +672,76 @@ def _writer_lock(brain_dir: Path, *, local_only: bool = False) -> Iterator[None]
             "this process reads under a sensitivity ceiling "
             f"({_READ_CEILING[0]}) and may not write the brain"
         )
+    role = contextlib.ExitStack()
     if not local_only:
-        _refuse_mirror(brain_dir)
-    state.mkdir(parents=True, exist_ok=True)
-    _check_layout(brain_dir)
-    fd = os.open(lock, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o644)
-    try:
-        if not _try_lock(fd):
-            raise WriterBusyError(
-                f"{brain_dir} is being written by another brainkit process "
-                f"(lock: {lock}); retry when it finishes"
-            )
-        # Asked with the lock in hand: a job takes this same lock to open its
-        # window, so one of the two always sees the other.
-        if not local_only and in_job_window(brain_dir):
-            raise WriterBusyError(
-                f"an agent job is running in {brain_dir}: what it changes is "
-                "checked when it ends, so nothing else may write until then"
-            )
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()}\n".encode())  # informational only
-        ignore = state / ".gitignore"
-        if not ignore.exists():
-            # Everything under .brainkit/ is disposable machine state.
-            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-            with os.fdopen(os.open(ignore, flags, 0o644), "w") as handle:
-                handle.write("*\n")
-        _HELD_LOCKS.add(key)
-        root = brain_dir.resolve()
-        _WRITE_ROOTS.add(root)
-        changes_before = _CHANGES[0]
+        _hold_role(brain_dir, role)
+    with role:
+        state.mkdir(parents=True, exist_ok=True)
+        _check_layout(brain_dir)
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o644)
         try:
-            yield
-            # Once per write operation, not per sub-step: the token cache
-            # follows the notes whenever they changed (or it is missing).
-            stale = _CHANGES[0] != changes_before
-            if (stale or not (brain_dir / _CACHE_FILE).is_file()) and (
-                brain_dir / NOTES_DIRNAME
-            ).is_dir():
-                _refresh_token_cache(brain_dir)
-                if stale:
-                    _refresh_vectors(brain_dir)
+            if not _try_lock(fd):
+                raise WriterBusyError(
+                    f"{brain_dir} is being written by another brainkit process "
+                    f"(lock: {lock}); retry when it finishes"
+                )
+            # Asked with the lock in hand: a job takes this same lock to open its
+            # window, so one of the two always sees the other.
+            if not local_only and in_job_window(brain_dir):
+                raise WriterBusyError(
+                    f"an agent job is running in {brain_dir}: what it changes is "
+                    "checked when it ends, so nothing else may write until then"
+                )
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode())  # informational only
+            ignore = state / ".gitignore"
+            if not ignore.exists():
+                # Everything under .brainkit/ is disposable machine state.
+                flags = (
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+                )
+                with os.fdopen(os.open(ignore, flags, 0o644), "w") as handle:
+                    handle.write("*\n")
+            _HELD_LOCKS.add(key)
+            root = brain_dir.resolve()
+            _WRITE_ROOTS.add(root)
+            changes_before = _CHANGES[0]
+            try:
+                yield
+                # Once per write operation, not per sub-step: the token cache
+                # follows the notes whenever they changed (or it is missing).
+                stale = _CHANGES[0] != changes_before
+                if (stale or not (brain_dir / _CACHE_FILE).is_file()) and (
+                    brain_dir / NOTES_DIRNAME
+                ).is_dir():
+                    _refresh_token_cache(brain_dir)
+            finally:
+                _WRITE_ROOTS.discard(root)
+                _HELD_LOCKS.discard(key)
         finally:
-            _WRITE_ROOTS.discard(root)
-            _HELD_LOCKS.discard(key)
-    finally:
-        os.close(fd)  # releases the OS lock
+            os.close(fd)  # releases the OS lock
 
 
 def refresh_projections(brain_dir: Path) -> None:
-    """Rebuild this machine's own projections of a bundle — the token cache
-    and any vectors — after its notes changed underneath them.
+    """Rebuild this machine's own projection of a bundle — the token cache —
+    after its notes changed underneath it.
 
     What a mirror does after a pull: the notes arrived by sync, so no write
-    here rebuilt the caches. Nothing but ``.brainkit/`` is touched.
+    here rebuilt the cache. Nothing but ``.brainkit/`` is touched.
     """
     if not (brain_dir / NOTES_DIRNAME).is_dir():
         return
     with _writer_lock(brain_dir, local_only=True):
         _refresh_token_cache(brain_dir)
-        _refresh_vectors(brain_dir)
 
 
-def _write_note(path: Path, meta: Meta, body: str) -> None:
+def _write_note(path: Path, meta: Meta, body: str, *, keep_owner: bool = True) -> None:
     """Write a note, leaving it untouched when nothing about it changed.
+
+    What only the owner says about a note (:data:`OWNER_FIELDS`) stays on it
+    when its writer says nothing about that, as its label does. ``keep_owner``
+    is off for the one writer that speaks for the owner (a record filed from
+    its original, which carries the owner's word).
 
     ``generated.at`` moves on every ingest, so a naive write makes
     re-ingesting identical input produce a diff on every note — the brain's
@@ -745,6 +766,11 @@ def _write_note(path: Path, meta: Meta, body: str) -> None:
         )
         if kept:
             meta = {**meta, "sensitivity": kept}
+    if previous is not None and keep_owner:
+        held = _typed_meta(previous)
+        said = {k: held[k] for k in OWNER_FIELDS if k in held and k not in meta}
+        if said:
+            meta = {**meta, **said}
     if previous is not None:
         stamped = dict(meta)
         raw = parse_note(previous).meta.get("generated", "")
@@ -1378,8 +1404,13 @@ def _merge_source(
     # independent confirmation.
     meta["corroboration"] = _corroboration(projects)
     if keep_incoming:
+        # (A page someone imported was fetched by no run, whatever project
+        # it names: only what it says itself of where its text is from, as
+        # a note written back from this brain does, is kept.)
         claimed_from = str(incoming.get("content_from") or "") if authored else ""
-        supplier = claimed_from if claimed_from in projects else project
+        supplier = (
+            (claimed_from if claimed_from in projects else "") if authored else project
+        )
         if supplier:
             meta["content_from"] = supplier
     elif existing.get("content_from"):
@@ -1458,9 +1489,9 @@ def ingest_research_project(
     _preflight(project_dir)
     ws = _owning_workspace(brain_dir)
     if ws is not None:
-        from brainkit import bronze
+        from brainkit import bronze, workspace
 
-        if not ws.is_writer or in_job_window(brain_dir):
+        if not workspace.writes(ws) or in_job_window(brain_dir):
             # Every caller keeps working on a mirror — the CLI, researchkit's
             # `--brain` and `brain add` — by handing the pack to the writer.
             # (And on the writer while an agent job runs: it is filed after.)
@@ -1484,6 +1515,8 @@ def ingest_research_project(
             )
         finally:
             _NEW_LABELS.pop(brain_dir.resolve(), None)
+        if ws is not None:
+            _private_by_term(ws, brain_dir, report, project_dir)
     if ws is not None and ws.table("research").get("copy_packs") is True:
         # A pack the brain was built from is bronze: keep it with the
         # workspace, so the notes can always be rebuilt from what they cite.
@@ -1494,6 +1527,79 @@ def ingest_research_project(
             # An agent job began meanwhile: the copy arrives through the inbox.
             bronze.submit_pack(ws, project_dir)
     return report
+
+
+_SENSITIVITY_LINE = re.compile(r"^sensitivity:.*\n", re.MULTILINE)
+
+
+def _private_by_term(
+    ws: Workspace,
+    brain_dir: Path,
+    report: IngestReport,
+    project_dir: Path | None = None,
+) -> None:
+    """A page a research run archived that names something on the owner's
+    private list is private, like anything else that names it; the run's own
+    pages, which are written from it, follow."""
+    from brainkit import privacy
+
+    # (A run that lies in a folder the owner marked private is private as a
+    # whole, like any file taken from there.)
+    # (Or was copied from one: the copy carries a file that says so, in its
+    # own folder or, for a run inside a run, in one above it.)
+    whole = bool(
+        project_dir
+        and (
+            privacy.under_private_path(ws, project_dir)
+            or any(
+                (folder / ".brainkit-private").is_file()
+                for folder in (project_dir, *list(project_dir.parents)[:3])
+            )
+        )
+    )
+    if not privacy.terms(ws) and not whole:
+        # (No term to look for; but a source another run shares may be
+        # private already, and this run's pages are written from it too.)
+        if raise_derived(brain_dir):
+            _build_index(brain_dir)
+        return
+    todo, paths = [report], []
+    while todo:
+        one = todo.pop()
+        # (The run's own pages too: its question and its summary may name
+        # what none of its sources does.)
+        paths += [*one.source_notes, one.topic_note, *one.report_notes]
+        todo += one.sub_reports
+    changed = False
+    for path in dict.fromkeys(paths):
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        note = parse_note(text)
+        label = note.meta.get("sensitivity")
+        if privacy.is_private(label) and not (
+            # (An older setup's default is nobody's decision: a run from a
+            # private folder says so in today's word, which stays.)
+            whole and label == privacy.OLD_SETUP_DEFAULT
+        ):
+            continue
+        if not (whole or privacy.named_term(ws, note.title, note.body)):
+            continue
+        head, fence, rest = text.partition("\n---\n")
+        line = f'sensitivity: "{privacy.PRIVATE}"\n'
+        head += "\n"
+        head = (
+            _SENSITIVITY_LINE.sub(line, head, count=1)
+            if _SENSITIVITY_LINE.search(head)
+            else head.replace("---\n", f"---\n{line}", 1)
+        )
+        _atomic_write(path, f"{head.rstrip(chr(10))}{fence}{rest}")
+        changed = True
+    # (Also when nothing changed now: a source another run made private is
+    # one this run's pages are written from too.)
+    if changed or raise_derived(brain_dir):
+        raise_derived(brain_dir)
+        _build_index(brain_dir)
 
 
 def _ingest_project(
@@ -1615,14 +1721,8 @@ def _ingest_project(
             tags=tags,
         )
 
-    landscape_notes = _ingest_landscape(
-        brain_dir,
-        result,
-        topic=topic,
-        project_name=project_name,
-        node_slug=node_slug,
-        note_by_url=note_by_url,
-        tags=tags,
+    landscape = _ingest_landscape(
+        brain_dir, result, project_name=project_name, note_by_url=note_by_url
     )
 
     skipped_materials = len(skip_reasons)
@@ -1665,7 +1765,7 @@ def _ingest_project(
         citations=citations,
         children=[r.topic_note for r in sub_reports],
         reports=report_notes,
-        landscape=landscape_notes,
+        landscape=landscape,
         parent=_parent,
         synthesis_failed=synthesis_failed,
         claims=claims,
@@ -1774,7 +1874,7 @@ def _write_node_note(
     parent: str,
     synthesis_failed: bool = False,
     claims: Sequence[tuple[str, Path | None]] = (),
-    landscape: Sequence[Path] = (),
+    landscape: str = "",
 ) -> Path:
     """Write one research run's note at the level its shape earns.
 
@@ -1817,9 +1917,9 @@ def _write_node_note(
     if children:
         body_parts += ["## Topics", _link_list(children, directory)]
     if landscape:
-        # The field by category: each page lists its tools and standards, and
-        # links the ones with a page of their own.
-        body_parts += ["## Landscape", _link_list(list(landscape), directory)]
+        # The field by category: what its sources name, the most-cited first
+        # (the number is how many of this run's sources carry the name).
+        body_parts += ["## Landscape", landscape]
     if reports:
         # Without this the report sections are unreachable: nothing links to
         # them, so the pyramid has a rung an agent can only find by search.
@@ -1857,6 +1957,13 @@ def _write_node_note(
                 at = 1 if summary else 0
                 body_parts[at:at] = kept
                 break
+    if twin.is_file() and not path.is_file():
+        # The run changes level with this write: what the owner said about
+        # its page (its label, a use note) goes with it to the new one.
+        was = _typed_meta(twin.read_text(encoding="utf-8"))
+        for name in ("sensitivity", *OWNER_FIELDS):
+            if name in was and name not in meta:
+                meta[name] = was[name]
     _write_note(path, meta, "\n\n".join(body_parts))
     # A run that gains sub-projects between ingests changes level. Drop the
     # note it used to be, or the brain would hold the same run twice.
@@ -1929,56 +2036,47 @@ def _ingest_landscape(
     brain_dir: Path,
     result: Mapping[str, object],
     *,
-    topic: str,
     project_name: str,
-    node_slug: str,
     note_by_url: Mapping[str, Path],
-    tags: list[str] | None = None,
-) -> list[Path]:
-    """Category and entity pages from the run's landscape ledger.
+) -> str:
+    """The run's landscape, as a short section for its own note.
 
     researchkit's ``publication.landscape.entities`` names every tool,
     standard and artifact its archived sources mention, each with the URLs
-    that carry the name. A topic note that lists several hundred sources is
-    past what an index can navigate, so the ledger becomes two levels a reader
-    descends: a page per category, and a page per entity that at least
-    ``_ENTITY_PAGE_MIN_SOURCES`` of this run's source notes name. A single
-    mention stays a row on its category page, linked to its one source.
+    that carry the name. They are listed by category, the most-cited first,
+    as names with the number of sources that carry them: enough to see the
+    field and to know what to search for. A name is found by search in the
+    sources that carry it.
+
+    Earlier versions wrote a page per category and per name. In a real brain
+    those were four notes in ten, and outranked the sources they pointed at.
+    The pages this run has from then are removed.
 
     A row with no archived source is left out: the brain holds what it can
-    show. A pack without a ledger writes nothing and returns ``[]``.
-
-    The way back up is ``parent`` in the frontmatter (category -> run, entity
-    -> category), not a link in the body: a body link from every entity made
-    each category the first inbound link of its own members, and breadcrumbs
-    followed it in circles.
-
-    ponytail: pages are per run, like report sections, so two runs that both
-    name an entity give it two pages. Merge by name across runs when shared
-    brains make that the common case.
+    show. A pack without a ledger gives "".
     """
     publication = result.get("publication")
     ledger = publication.get("landscape") if isinstance(publication, Mapping) else None
     rows = ledger.get("entities") if isinstance(ledger, Mapping) else None
-    categories_dir = brain_dir / NOTES_DIRNAME / CATEGORIES_DIRNAME
-    entities_dir = brain_dir / NOTES_DIRNAME / ENTITIES_DIRNAME
     name_digest = hashlib.sha1(project_name.encode("utf-8")).hexdigest()[:8]
     prefix = f"{slugify(project_name)[:40] or 'run'}-{name_digest}"
+    for dirname in (CATEGORIES_DIRNAME, ENTITIES_DIRNAME):
+        directory = brain_dir / NOTES_DIRNAME / dirname
+        if directory.is_dir():
+            for stale in directory.glob(f"{prefix}--*.md"):
+                _unlink(stale)
 
-    # label -> [(name, what, aliases, source notes)]
-    grouped: dict[str, list[tuple[str, str, list[str], list[Path]]]] = {}
+    grouped: dict[str, list[tuple[str, int]]] = {}  # label -> [(name, sources)]
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, Mapping):
             continue
         name = _cell(row.get("name"))
         urls = row.get("urls")
-        sources = list(
-            dict.fromkeys(
-                note_by_url[str(url)]
-                for url in (urls if isinstance(urls, list) else [])
-                if str(url) in note_by_url
-            )
-        )
+        sources = {
+            note_by_url[str(url)]
+            for url in (urls if isinstance(urls, list) else [])
+            if str(url) in note_by_url
+        }
         if not name or not sources:
             continue
         label = (
@@ -1986,117 +2084,27 @@ def _ingest_landscape(
             if row.get("kind") == "instance"
             else _cell(row.get("category")) or "Other"
         )
-        aliases = row.get("aliases")
-        grouped.setdefault(label, []).append(
-            (
-                name,
-                _cell(row.get("what")),
-                [_cell(a) for a in aliases] if isinstance(aliases, list) else [],
-                sources,
-            )
-        )
-
-    written: dict[Path, list[Path]] = {categories_dir: [], entities_dir: []}
-    used: set[str] = set()
-
-    def unique(base: str) -> str:
-        slug, n = base, 2
-        while slug in used:
-            slug = f"{base}-{n}"
-            n += 1
-        used.add(slug)
-        return slug
-
-    def rel(target: Path, base: Path) -> str:
-        return os.path.relpath(target, base).replace(os.sep, "/")
-
-    titles: dict[Path, str] = {}
-
-    def title_of(source: Path) -> str:
-        if source not in titles:
-            note = parse_note(source.read_text(encoding="utf-8"))
-            titles[source] = note.title or source.stem
-        return titles[source]
-
+        grouped.setdefault(label, []).append((name, len(sources)))
+    lines: list[str] = []
     # Largest category first; the artifacts a field produces after its tools.
-    order = sorted(grouped, key=lambda c: (c == _ARTIFACTS_LABEL, -len(grouped[c]), c))
-    for label in order:
-        members = sorted(grouped[label], key=lambda m: (-len(m[3]), m[0].lower()))
-        category_slug = unique(f"{prefix}--{slugify(label)[:48] or 'category'}")
-        category_path = categories_dir / f"{category_slug}.md"
-        lines = ["| Name | What it is | Sources |", "|---|---|---|"]
-        for name, what, aliases, sources in members:
-            cell = _link_text(name)
-            if len(sources) >= _ENTITY_PAGE_MIN_SOURCES:
-                entity_slug = unique(f"{prefix}--{slugify(name)[:48] or 'entity'}")
-                entity_path = entities_dir / f"{entity_slug}.md"
-                entity_meta: dict[str, object] = {
-                    "title": name,
-                    "slug": entity_slug,
-                    "type": "entity",
-                    "project": project_name,
-                    "parent": category_slug,
-                    "topics": topic,
-                    "category": label,
-                    "source_count": len(sources),
-                }
-                if aliases:
-                    entity_meta["aliases"] = aliases
-                if what:
-                    entity_meta["description"] = _ellipsize(what, _DESC_CHARS)
-                if tags:
-                    entity_meta["tags"] = tags
-                entity_meta["generated"] = _generated()
-                body = [what or name, f"Category: {label} ({topic})"]
-                if aliases:
-                    body.append("Also called: " + ", ".join(aliases))
-                body += [
-                    "## Named by",
-                    "\n".join(
-                        _link_line(source, entities_dir, title_of(source))
-                        for source in sources
-                    ),
-                ]
-                entities_dir.mkdir(parents=True, exist_ok=True)
-                _write_note(entity_path, entity_meta, "\n\n".join(body))
-                written[entities_dir].append(entity_path)
-                cell = f"[{cell}]({rel(entity_path, categories_dir)})"
-            refs = " ".join(
-                f"[{k}]({rel(source, categories_dir)})"
-                for k, source in enumerate(sources[:4], start=1)
-            )
-            lines.append(f"| {cell} | {what or '—'} | {refs} |")
-        names = ", ".join(m[0] for m in members[:6])
-        category_meta: dict[str, object] = {
-            "title": f"{label} ({topic})",
-            "slug": category_slug,
-            "type": "category",
-            "project": project_name,
-            "parent": node_slug,
-            "topics": topic,
-            "entity_count": len(members),
-            "description": _ellipsize(f"{len(members)} named: {names}", _DESC_CHARS),
-        }
-        if tags:
-            category_meta["tags"] = tags
-        category_meta["generated"] = _generated()
-        intro = (
-            f"{len(members)} named by this run's sources, the most-cited first. "
-            "A linked name has a page of its own; the numbers are its sources."
+    for label in sorted(
+        grouped, key=lambda c: (c == _ARTIFACTS_LABEL, -len(grouped[c]), c)
+    ):
+        members = sorted(grouped[label], key=lambda m: (-m[1], m[0].lower()))
+        named = ", ".join(
+            f"{_link_text(name)} ({count})" if count > 1 else _link_text(name)
+            for name, count in members[:_LANDSCAPE_NAMES]
         )
-        categories_dir.mkdir(parents=True, exist_ok=True)
-        _write_note(category_path, category_meta, intro + "\n\n" + "\n".join(lines))
-        written[categories_dir].append(category_path)
+        more = len(members) - _LANDSCAPE_NAMES
+        lines.append(
+            f"- **{_link_text(label)}** ({len(members)}): {named}"
+            + (f", and {more} more" if more > 0 else "")
+        )
+    return "\n".join(lines)
 
-    # Like report sections: stale pages go AFTER the write, so an unchanged
-    # run rewrites nothing and a changed one drops what it no longer has.
-    for directory, paths in written.items():
-        current = {path.name for path in paths}
-        if directory.is_dir():
-            for stale in directory.glob(f"{prefix}--*.md"):
-                if stale.name not in current:
-                    _unlink(stale)
-    return written[categories_dir]
+
+# How many names of one category a run's note lists (the most-cited ones).
+_LANDSCAPE_NAMES = 20
 
 
 def _ingest_report_sections(
@@ -2402,6 +2410,7 @@ def ingest_notes(
     force: bool = False,
     namespace: str | None = None,
     expect_digest: str | None = None,
+    owner_fields: bool = False,
 ) -> NotesReport:
     """Ingest arbitrary frontmattered markdown (a file or a directory).
 
@@ -2443,6 +2452,7 @@ def ingest_notes(
             force=force,
             namespace=namespace,
             expect_digest=expect_digest,
+            owner_fields=owner_fields,
         )
 
 
@@ -2454,6 +2464,7 @@ def _ingest_note_files(
     force: bool,
     namespace: str | None = None,
     expect_digest: str | None = None,
+    owner_fields: bool = False,
 ) -> NotesReport:
     sources_dir = brain_dir / NOTES_DIRNAME / SOURCES_DIRNAME
     imported_dir = brain_dir / NOTES_DIRNAME / IMPORTED_DIRNAME
@@ -2526,6 +2537,11 @@ def _ingest_note_files(
         for path, note in everything
     }
     on_file = frozenset(restricted)  # before this batch adds to it
+    unknown = _unknown_rank(brain_dir)
+    # (An old id of a note here is that note, not an unknown one.)
+    alias_of = _alias_map(
+        {(n.meta.get("slug") or p.stem): (p, n) for p, n in everything}
+    )
     path_of: dict[str, Path] = {}  # slug -> where that import lives now
     for directory in import_dirs:
         if not directory.is_dir():
@@ -2540,6 +2556,13 @@ def _ingest_note_files(
             path_of[existing.stem] = existing
             if origin:
                 slug_of[origin] = existing.stem
+    if namespace == RECORDS_DIRNAME and not owner_fields:
+        # (A record is the brain's note of an original in raw/, with the
+        # owner's word about it: nothing else may pass for one.)
+        raise ValueError(
+            "records are filed from originals (`brainkit capture`), not imported: "
+            "choose another --namespace"
+        )
     if expect_digest is not None and len(files) != 1:
         raise ValueError("--expect-digest applies to a single-file import")
     if expect_digest is not None and len(expect_digest) < 8:
@@ -2555,13 +2578,59 @@ def _ingest_note_files(
             skipped.append(f"{path.name}: {problem}")
             continue
         meta = _typed_meta(text)
+        odd = [key for key in meta if key != key.strip()]
+        if odd:
+            # (`"gold "` is written back as `gold`: a key that only looks like
+            # another one must not become it.)
+            skipped.append(
+                f"{path.name}: the frontmatter key {odd[0]!r} has spaces around it"
+            )
+            continue
+        if not owner_fields:
+            # What may be used from a note, and that it is gold, is the
+            # owner's to say (`capture --use`, `label --use`, `gold`): a
+            # document that says it of itself says nothing.
+            for name in OWNER_FIELDS:
+                meta.pop(name, None)
         body = parse_note(text).body.strip()
+        if owner is not None and not owner_fields:
+            # A page is judged like anything else that comes in: one that
+            # names something on the owner's private list, or lies in a
+            # private folder, is private whatever it says of itself.
+            from brainkit import privacy
+
+            if (
+                privacy.named_term(
+                    owner,
+                    # (What it will be called and described as, too: a page
+                    # with no title takes its file's name.)
+                    str(meta.get("title") or path.stem),
+                    str(meta.get("description") or ""),
+                    body,
+                )
+                or privacy.under_private_path(owner, path)
+                # (Or marks itself so, "confidential", and is no page from
+                # the web, where those words are part of what a page says.)
+                or (
+                    not str(meta.get("url") or "").startswith(("http://", "https://"))
+                    and privacy.marker(f"{meta.get('title') or ''}\n{body}")
+                )
+            ) and not privacy.is_private(str(meta.get("sensitivity") or "")):
+                meta["sensitivity"] = privacy.brain_default(owner) or privacy.PRIVATE
         if not body:
             skipped.append(f"{path.name}: empty body")
             continue
         # A record is identified by its upstream id, never by a URL: it must
         # not merge into a source note (where the fuller capture wins).
         is_record = meta.get("type") == "record"
+        if is_record and not owner_fields:
+            # (A record is the brain's note of an original in raw/, and
+            # carries the owner's word about it: nothing else passes for one.)
+            skipped.append(
+                f"{path.name}: a record is filed from an original (`brainkit "
+                "capture`), not imported"
+            )
+            continue
         url = "" if is_record else str(meta.get("url") or "")
         if is_record and not (meta.get("source") and meta.get("external_id")):
             skipped.append(
@@ -2654,7 +2723,15 @@ def _ingest_note_files(
         if url:
             continue
         label = meta.get("sensitivity")
-        if "sensitivity" not in meta and prior is not None:
+        if prior is not None and not owner_fields:
+            # An import never makes a page less private than it is, whatever
+            # the file says of itself: that is the owner's to say (`label`).
+            held = _typed_meta(prior.read_text(encoding="utf-8")).get("sensitivity")
+            if "sensitivity" not in meta or sensitivity_rank(held) > sensitivity_rank(
+                label
+            ):
+                label = held
+        elif "sensitivity" not in meta and prior is not None:
             label = _typed_meta(prior.read_text(encoding="utf-8")).get("sensitivity")
         if "sensitivity" not in meta and prior is None and intake:
             # New, and its author named no label: the workspace's rule for new
@@ -2665,6 +2742,12 @@ def _ingest_note_files(
                 f"{path.name}: unknown sensitivity {label!r} is treated as "
                 f"{SENSITIVITIES[-1]}"
             )
+        if slug in on_file and not owner_fields:
+            # (Also when it takes the place of a note that came from another
+            # file: the page with this id is not made less private.)
+            floor = restricted[slug]
+            if floor > sensitivity_rank(label):
+                label = SENSITIVITIES[min(floor, len(SENSITIVITIES) - 1)]
         restricted[slug] = sensitivity_rank(label)
         derives[slug] = [_ref_slug(n) for n in _as_list(meta.get("derived_from"))]
         was = (
@@ -2721,7 +2804,12 @@ def _ingest_note_files(
     for _ in derives:  # a chain inside the batch settles in at most that many passes
         raised = False
         for slug, names in derives.items():
-            level = max([restricted[slug], *(restricted.get(n, -1) for n in names)])
+            level = max(
+                [
+                    restricted[slug],
+                    *(restricted.get(alias_of.get(n, n), unknown) for n in names),
+                ]
+            )
             raised = raised or level > restricted[slug]
             restricted[slug] = level
         if not raised:
@@ -2909,6 +2997,11 @@ def _ingest_note_files(
             for name in _UNION_FIELDS:
                 if name not in imported_meta and existing_meta.get(name):
                     imported_meta[name] = existing_meta[name]
+            if not owner_fields:
+                # (Also when the note moves to another file with this write.)
+                for name in OWNER_FIELDS:
+                    if name in existing_meta:
+                        imported_meta[name] = existing_meta[name]
             level = min(restricted[slug], len(SENSITIVITIES) - 1)
             if level >= 0:
                 imported_meta["sensitivity"] = SENSITIVITIES[level]
@@ -2926,7 +3019,7 @@ def _ingest_note_files(
                 imported_meta["derived_digests"] = pinned
             elif imported_meta.get("derived_from"):
                 repin.append(note_path)
-            _write_note(note_path, imported_meta, body)
+            _write_note(note_path, imported_meta, body, keep_owner=not owner_fields)
             written.append(note_path)
         for stale in moved:
             if stale.is_file() and stale not in written:
@@ -2957,6 +3050,8 @@ def sensitivity_rank(level: object) -> int:
     text = str(level or "").strip().casefold()
     if not text:
         return -1
+    if text == PRIVATE:
+        return len(SENSITIVITIES) - 1
     return SENSITIVITIES.index(text) if text in SENSITIVITIES else len(SENSITIVITIES)
 
 
@@ -2975,16 +3070,80 @@ _READ_CEILING = [""]
 
 def set_read_ceiling(level: str) -> None:
     """Hide every note more sensitive than ``level`` from this process."""
-    if level and level not in SENSITIVITIES:
-        raise ValueError(
-            f"bad sensitivity {level!r}: one of {', '.join(SENSITIVITIES)}"
-        )
+    if level and level not in LABELS:
+        raise ValueError(f"bad sensitivity {level!r}: one of {', '.join(LABELS)}")
     _READ_CEILING[0] = level
+
+
+@contextmanager
+def reading_under(level: str) -> Iterator[None]:
+    """Read under ``level`` as well as the ceiling already set (the stricter
+    one), for the length of the block. It can narrow what is read, never widen."""
+    before = _READ_CEILING[0]
+    asked = [name for name in (before, level) if name]
+    set_read_ceiling(min(asked, key=sensitivity_rank, default=""))
+    try:
+        yield
+    finally:
+        _READ_CEILING[0] = before
 
 
 def read_ceiling() -> str:
     """The level this process reads under ("" when it sees everything)."""
     return _READ_CEILING[0]
+
+
+def _unknown_rank(brain_dir: Path) -> int:
+    """How private a source is taken to be when this brain has no note with
+    its id. Ordinarily that says nothing (-1). In a brain that also reads
+    others (its sub-brains, or the brain above it) it may be one of their
+    notes, which this brain cannot vouch for (it may be relabelled, renamed or
+    deleted there, or not be on this machine): the strictest, so a page built
+    from one stays private."""
+    from brainkit import subs
+
+    owner = _owning_workspace(brain_dir)
+    declared = owner is not None and subs.reads_others(owner)
+    return len(SENSITIVITIES) - 1 if declared else -1
+
+
+_RUN_PAGES = frozenset({"domain", "topic", "report", "category", "entity"})
+
+
+def _run_derivations(notes: Sequence[tuple[Path, Note]]) -> dict[str, list[str]]:
+    """What the pages of a research run are built from, by id: a run's topic,
+    its report sections and its landscape pages are written from all of the
+    run's sources (a topic lists every one by title, and quotes them), and a
+    domain from its topics. None of them names that in ``derived_from``."""
+    by_run: dict[str, list[str]] = {}
+    children: dict[str, list[str]] = {}
+    sections: dict[str, list[str]] = {}
+    for path, note in notes:
+        slug = note.meta.get("slug") or path.stem
+        if note.meta.get("type") == "source":
+            runs = _read_list(note.meta.get("projects", "")) or (
+                [note.meta["project"]] if note.meta.get("project") else []
+            )
+            for run in runs:
+                by_run.setdefault(run, []).append(slug)
+        elif note.meta.get("type") == "topic" and note.meta.get("parent"):
+            children.setdefault(note.meta["parent"], []).append(slug)
+        elif note.meta.get("type") == "report" and note.meta.get("project"):
+            # (A topic lists its report sections by title.)
+            sections.setdefault(note.meta["project"], []).append(slug)
+    out: dict[str, list[str]] = {}
+    for path, note in notes:
+        kind = note.meta.get("type")
+        if kind not in _RUN_PAGES:
+            continue
+        slug = note.meta.get("slug") or path.stem
+        built = [*by_run.get(note.meta.get("project", ""), ())]
+        built += children.get(slug, []) if kind == "domain" else []
+        if kind in ("topic", "domain"):
+            built += sections.get(note.meta.get("project", ""), [])
+        if built:
+            out[slug] = built
+    return out
 
 
 def raise_derived(brain_dir: Path) -> list[str]:
@@ -2996,6 +3155,8 @@ def raise_derived(brain_dir: Path) -> list[str]:
     wider audience would go on reading its summary. Returns the ids raised.
     """
     notes = _iter_notes(brain_dir, with_forgotten=True)
+    unknown = _unknown_rank(brain_dir)
+    old = _alias_map({(n.meta.get("slug") or p.stem): (p, n) for p, n in notes})
     rank = {
         (note.meta.get("slug") or path.stem): sensitivity_rank(
             note.meta.get("sensitivity")
@@ -3012,11 +3173,15 @@ def raise_derived(brain_dir: Path) -> list[str]:
         for path, note in notes
         if note.meta.get("derived_from") or note.meta.get(FORGOTTEN_SOURCES)
     }
+    for slug, names in _run_derivations(notes).items():
+        derives.setdefault(slug, []).extend(names)
     raised: dict[str, int] = {}
     for _ in derives:  # a chain settles in at most that many passes
         moved = False
         for slug, names in derives.items():
-            level = max([rank[slug], *(rank.get(name, -1) for name in names)])
+            level = max(
+                [rank[slug], *(rank.get(old.get(n, n), unknown) for n in names)]
+            )
             if level > rank[slug]:
                 rank[slug] = raised[slug] = level
                 moved = True
@@ -3141,6 +3306,19 @@ def _within_ceiling(note: Note) -> bool:
     ) <= sensitivity_rank(ceiling)
 
 
+@contextmanager
+def counting_everything() -> Iterator[None]:
+    """Read with no ceiling, to COUNT what a reader may not see: an honest
+    account of a reading says how much it left out. Nothing read inside the
+    block may be shown, named or written anywhere."""
+    ceiling = _READ_CEILING[0]
+    _READ_CEILING[0] = ""
+    try:
+        yield
+    finally:
+        _READ_CEILING[0] = ceiling
+
+
 def _iter_notes(
     brain_dir: Path, *, with_forgotten: bool = False
 ) -> list[tuple[Path, Note]]:
@@ -3241,31 +3419,36 @@ def _entry(path: Path, note: Note, base: Path, suffix: str = "") -> str:
     return line + suffix
 
 
-def _write_dir_index(directory: Path, heading: str, lines: list[str]) -> None:
-    """An ``index.md`` for one level (OKF §8, no frontmatter)."""
-    if not directory.is_dir():
-        return
-    body = [f"# {heading}", "", f"{len(lines)} notes.", ""] + (lines or ["*(empty)*"])
-    target = directory / INDEX_FILENAME
-    text = "\n".join(body) + "\n"
-    if not target.is_file() or target.read_text(encoding="utf-8") != text:
-        _atomic_write(target, text)
+def _drop_level_indexes(brain_dir: Path) -> None:
+    """Remove the flat per-level listings earlier versions wrote
+    (``notes/<level>/index.md``): megabytes nobody could read, and a second
+    place a forgotten note's title lived on. ``brainkit map`` walks every
+    level in steps instead. Only a file brainkit generated is removed."""
+    for dirname in _LEVEL_DIRNAME.values():
+        target = brain_dir / NOTES_DIRNAME / dirname / INDEX_FILENAME
+        try:
+            with target.open(encoding="utf-8") as handle:
+                generated = handle.readline() == f"# {dirname.capitalize()} index\n"
+        except OSError:
+            continue
+        if generated:
+            target.unlink(missing_ok=True)
 
 
-def _render_index(brain_dir: Path, *, write_levels: bool = True) -> str:
-    """Regenerate the brain's index files — the map an agent reads first.
+def _render_index(brain_dir: Path) -> str:
+    """The brain's root index: the map an agent reads first.
 
     The root ``index.md`` is the TOP of the pyramid and nothing else:
-    domains, then topics, then a pointer to each level's own index. It
+    domains, then topics, then how many notes each level holds. It
     deliberately does not list sources or report sections. The flat
     every-topic-times-every-source listing it replaces measured 17.9 KB at 4
     topics and 83 sources, which extrapolates to ~450 KB at a hundred topics
     — an artifact no agent can afford to load, describing a brain it is
     supposed to make navigable.
 
-    Each ``notes/<level>/index.md`` then lists that level in full, so the
-    detail is one hop away rather than absent: OKF §8 progressive disclosure,
-    which is what the spec prescribes and what brainkit has been claiming.
+    Below the top there is no listing file: ``brainkit map`` walks every
+    level a step at a time, worked out from the notes, so nothing can go
+    stale and no step is longer than a page.
     """
     notes = _iter_notes(brain_dir)
     by_kind: dict[str, list[tuple[Path, Note]]] = {}
@@ -3289,7 +3472,7 @@ def _render_index(brain_dir: Path, *, write_levels: bool = True) -> str:
         f"{counts} · generated {_now()}",
         "",
         "Descend: a domain note summarizes its topics, a topic note lists its",
-        "sources. Every level's full listing lives in its own `index.md`.",
+        "sources. `brainkit map` walks every level, a step at a time.",
     ]
 
     if domains:
@@ -3318,18 +3501,9 @@ def _render_index(brain_dir: Path, *, write_levels: bool = True) -> str:
     lines += ["", "## Levels", ""]
     for kind, dirname in _LEVEL_DIRNAME.items():
         directory = brain_dir / NOTES_DIRNAME / dirname
-        entries = sorted(by_kind.get(kind, []), key=lambda pair: pair[0].name)
-        if write_levels:
-            _write_dir_index(
-                directory,
-                f"{dirname.capitalize()} index",
-                [_entry(p, n, directory) for p, n in entries],
-            )
-        if entries:
-            lines.append(
-                f"* [{dirname}]({NOTES_DIRNAME}/{dirname}/{INDEX_FILENAME}) "
-                f"— {len(entries)} notes"
-            )
+        entries = by_kind.get(kind, [])
+        if entries and directory.is_dir():
+            lines.append(f"* `{NOTES_DIRNAME}/{dirname}/` — {len(entries)} notes")
 
     # OKF §12: the bundle-root index is the one place frontmatter is allowed
     # in an index file, and the one place the targeted spec version is stated.
@@ -3338,7 +3512,7 @@ def _render_index(brain_dir: Path, *, write_levels: bool = True) -> str:
 
 
 def build_index(brain_dir: Path) -> Path:
-    """Write the root index and every level index; return the root's path.
+    """Write the root index; return its path.
 
     An index whose CONTENT is unchanged keeps its old generation stamp, so
     regenerating never dirties the tree on its own — same contract as
@@ -3352,6 +3526,7 @@ def _build_index(brain_dir: Path) -> Path:
     text = _render_index(brain_dir)
     index = brain_dir / INDEX_FILENAME
     index.parent.mkdir(parents=True, exist_ok=True)
+    _drop_level_indexes(brain_dir)
     if index.is_file():
         previous = index.read_text(encoding="utf-8")
         if _STAMP.sub("", previous) == _STAMP.sub("", text):
@@ -3606,8 +3781,6 @@ class _Row:
     detail: Mapping[str, object]
     # Set when the note was lifted by what it cites (decision 003).
     propagated_from: str = ""
-    # Found only by the embedding arm (rung 2), no lexical match at all.
-    via_vectors: bool = False
 
 
 @dataclass
@@ -3678,6 +3851,11 @@ def _refresh_token_cache(brain_dir: Path) -> None:
     """Rewrite the token cache to match the notes — writers only, and only
     when it would change (an unchanged brain stays byte-identical)."""
     corpus = Corpus(brain_dir)
+    # (No reader under a ceiling gets here: the writer lock refuses it, so
+    # what is kept is never a part of the brain passing for all of it.)
+    from brainkit import atlas  # (atlas reads this module)
+
+    atlas.save_top(brain_dir, corpus)
     text = json.dumps(
         {"key": _cache_key(), "entries": corpus.fresh},
         ensure_ascii=False,
@@ -3710,6 +3888,9 @@ class Corpus:
 
     def __init__(self, brain_dir: Path) -> None:
         self.brain_dir = brain_dir
+        # What its builder could read: a reader under a stricter ceiling gets
+        # a snapshot of its own (:func:`_fit`).
+        self.ceiling = _READ_CEILING[0]
         self.notes = _iter_notes(brain_dir)
         self.docs: list[_Doc] = []
         lengths: dict[str, list[int]] = {}
@@ -3757,36 +3938,6 @@ class Corpus:
         self._df: dict[str, int] = {}
         self._by_slug: dict[str, tuple[Path, Note]] | None = None
         self._graph: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None
-        self._semantic: tuple[StaticModel, VectorIndex] | tuple[()] | None = None
-        self._units: set[tuple[str, str, str]] | None = None
-
-    def semantic(
-        self, query: str, vector: Sequence[float] | None = None
-    ) -> list[tuple[str, float]]:
-        """Notes by embedding similarity to ``query`` (or to an externally
-        computed ``vector`` in an imported index's space) — [] without rung 2."""
-        if vector is not None:
-            index = load_index_named(self.brain_dir, _imported_model(self.brain_dir))
-            if index is None or len(vector) != index.dims:
-                raise ValueError("no imported vector index matches that query vector")
-            norm = math.sqrt(sum(v * v for v in vector)) or 1.0
-            return index.rank(
-                [v / norm for v in vector], _VECTOR_DEPTH, self.current_units()
-            )
-        if self._semantic is None:
-            self._semantic = _load_vectors(self.brain_dir)
-        if not self._semantic:
-            return []
-        model, index = self._semantic
-        return index.rank(model.encode(query), _VECTOR_DEPTH, self.current_units())
-
-    def current_units(self) -> set[tuple[str, str, str]]:
-        """The current section keys: vectors for anything else are stale (an
-        imported index is never refreshed by an ingest, and a native one is
-        not when the model is missing)."""
-        if self._units is None:
-            self._units = unit_keys(vector_units(self))
-        return self._units
 
     def df(self, term: str) -> int:
         if term not in self._df:
@@ -3820,6 +3971,16 @@ class Corpus:
         if self._graph is None:
             self._graph = link_graph(self.brain_dir, self.by_slug)
         return self._graph
+
+
+def _fit(corpus: Corpus) -> Corpus:
+    """``corpus``, or a new snapshot when the reader's ceiling is stricter now
+    than when it was taken (it would still hold what is hidden from them)."""
+    now = _READ_CEILING[0]
+    wider = now and (
+        not corpus.ceiling or sensitivity_rank(corpus.ceiling) > sensitivity_rank(now)
+    )
+    return Corpus(corpus.brain_dir) if wider else corpus
 
 
 def _stem(term: str) -> str:
@@ -3874,128 +4035,6 @@ def _derived_unverified(note: Note) -> bool:
     return authored and not _human_verified(note)
 
 
-_VECTOR_DEPTH = 50
-
-
-def model_dir() -> Path:
-    """Where the rung-2 model lives: ``$BRAINKIT_MODEL_DIR``, else the cache."""
-    env = os.environ.get("BRAINKIT_MODEL_DIR")
-    return Path(env) if env else default_model_dir()
-
-
-def _load_vectors(brain_dir: Path) -> tuple[StaticModel, VectorIndex] | tuple[()]:
-    try:
-        model = StaticModel.load(model_dir())
-    except (OSError, ValueError):
-        return ()
-    index = load_index(brain_dir, model)
-    return (model, index) if index is not None else ()
-
-
-def _external_index(meta_path: Path) -> bool:
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return isinstance(meta, dict) and bool(meta.get("external"))
-
-
-def _imported_model(brain_dir: Path) -> str:
-    """The one externally imported vector index's model name, or ""."""
-    root = brain_dir / ".brainkit" / "vectors"
-    names = sorted(
-        d.name
-        for d in (root.iterdir() if root.is_dir() else [])
-        if _external_index(d / "meta.json")
-    )
-    if len(names) > 1:
-        raise ValueError(
-            "several imported vector indexes (" + ", ".join(names) + "); "
-            "remove all but the one --query-vector was computed with"
-        )
-    return names[0] if names else ""
-
-
-def _refresh_vectors(brain_dir: Path) -> None:
-    """Keep an existing rung-2 index in step with the notes (only changed
-    sections are re-embedded). A brain without one is left alone."""
-    if not (brain_dir / ".brainkit" / "vectors").is_dir():
-        return
-    try:
-        model = StaticModel.load(model_dir())
-    except (OSError, ValueError):
-        return
-    if (brain_dir / ".brainkit" / "vectors" / model.name).is_dir():
-        build_vectors(brain_dir, model, vector_units(Corpus(brain_dir)))
-
-
-def vector_units(corpus: Corpus) -> list[tuple[str, str, str]]:
-    """What rung 2 embeds: each note SECTION, prefixed with its title and
-    heading path (a contextualized chunk), capped at 2,000 characters."""
-    units: list[tuple[str, str, str]] = []
-    for doc in corpus.docs:
-        body = _own_body(doc.note)
-        found = sections(body) or [Section((), 0, 0, len(body.splitlines()))]
-        for section in found:
-            text = _section_text(body, section)
-            if not text.strip() and section.path:
-                continue
-            label = " > ".join(section.path)
-            head = doc.note.title + (f" > {label}" if label else "")
-            units.append((doc.slug, label, f"{head}\n{text}"[:2000]))
-    return units
-
-
-def _fuse(
-    scored: list[tuple[float, tuple[int, int, float], _Row, dict[str, object]]],
-    semantic: Mapping[str, float],
-    query_seq: tuple[str, ...],
-    weight: float,
-) -> list[tuple[float, tuple[int, int, float], _Row, dict[str, object]]]:
-    """Fuse the lexical ranking with the embedding ranking.
-
-    ``rrf``: reciprocal-rank fusion, k = 60, the lexical arm at weight 1 and
-    the vector arm at :data:`_VECTOR_WEIGHT`, plus a top-rank bonus so an
-    exact lexical hit cannot be diluted. ``maxmin``: Basic Memory's
-    max(v, f) + 0.3 x min(v, f) over max-normalized scores. Exact-title
-    matches keep their place at the top either way.
-    """
-    lexical = [item for item in scored if not item[2].via_vectors]
-    lex_rank = {item[2].doc.slug: rank for rank, item in enumerate(lexical, 1)}
-    vec_order = sorted(semantic, key=lambda slug: (-semantic[slug], slug))
-    vec_rank = {slug: rank for rank, slug in enumerate(vec_order, 1)}
-    top_lex = max((item[0] for item in lexical), default=0.0) or 1.0
-    top_vec = max((max(v, 0.0) for v in semantic.values()), default=0.0) or 1.0
-    fused: list[tuple[float, tuple[int, int, float], _Row, dict[str, object]]] = []
-    for score, key, row, detail in scored:
-        slug = row.doc.slug
-        if _FUSION == "maxmin":
-            a = (score / top_lex) if slug in lex_rank else 0.0
-            b = max(semantic.get(slug, 0.0), 0.0) / top_vec
-            value = max(a, b) + 0.3 * min(a, b)
-        else:
-            value = 0.0
-            for rank, arm in (
-                (lex_rank.get(slug), 1.0),
-                (vec_rank.get(slug), weight),
-            ):
-                if rank is not None:
-                    value += arm / (60 + rank)
-                    value += 0.05 if rank == 1 else 0.02 if rank <= 3 else 0.0
-        if detail:
-            detail = {**detail, "cosine": round(semantic.get(slug, 0.0), 4)}
-        fused.append((value, key, row, detail))
-    fused.sort(
-        key=lambda item: (
-            not (_EXACT_TITLE_FIRST and item[2].doc.title_seq == query_seq),
-            -item[0],
-            *item[1],
-            item[2].doc.path.name,
-        )
-    )
-    return fused
-
-
 def _hit_labels(note: Note) -> tuple[str, ...]:
     labels: list[str] = []
     if note.meta.get("synthesis") == "failed":
@@ -4035,8 +4074,6 @@ def search(
     corpus: Corpus | None = None,
     as_of: str | None = None,
     include_drafts: bool = False,
-    vectors: bool = False,
-    query_vector: Sequence[float] | None = None,
 ) -> list[SearchHit]:
     """Lexical retrieval over the brain; every hit carries its citation URL.
 
@@ -4046,15 +4083,35 @@ def search(
     coverage, then level, then CONTENT date, then path — vector-free but not
     time-blind. ``explain`` attaches the per-term arithmetic to each hit.
     """
+    corpus = _fit(corpus) if corpus is not None else Corpus(brain_dir)
+    scored = _ranked(corpus, query, kind, explain, as_of, include_drafts)
+    terms = list(dict.fromkeys(_terms(query)))
+    # Snippets only for what is returned: finding one scans a whole body.
+    return [
+        _hit(row, score, detail if explain else None, terms)
+        for score, _key, row, detail in scored[:limit]
+    ]
+
+
+_Scored = tuple[float, tuple[int, int, float], "_Row", dict[str, object]]
+
+
+def _ranked(
+    corpus: Corpus,
+    query: str,
+    kind: str | None,
+    explain: bool,
+    as_of: str | None,
+    include_drafts: bool,
+) -> list[_Scored]:
+    """Every note that answers ``query``, best first: what :func:`search`
+    returns the top of."""
     cutoff = _instant(as_of) if as_of else None
     if as_of and cutoff is None:  # validated first: an abstention is no excuse
         raise ValueError(f"as-of {as_of!r} is not an ISO date or datetime")
     sequence = _terms(query)
     terms = list(dict.fromkeys(sequence))
-    if not terms and not (vectors or query_vector):
-        return []
-    corpus = corpus or Corpus(brain_dir)
-    if not corpus.docs:
+    if not terms or not corpus.docs:
         return []
     # IDF is global — over the whole brain, not the filtered subset — so a
     # --kind filter narrows *what comes back*, never what a term is worth.
@@ -4123,28 +4180,13 @@ def search(
     # Abstention is a property of the QUERY, judged before any --kind filter:
     # filtering to topics must not turn "the brain answers this" into "it
     # does not" just because the answer arrived through a source.
-    # Rung 2 is opt-in (decision 008): on when asked for, with the measured
-    # weights, or forced on by the experiment constants.
-    weight = _VECTOR_WEIGHT or (_OPT_IN_WEIGHT if vectors or query_vector else 0.0)
-    rescue = _VECTOR_RESCUE or (_OPT_IN_RESCUE if vectors or query_vector else 0.0)
-    semantic = corpus.semantic(query, query_vector) if weight else []
     if (
         _ABSTAIN_BELOW
         and max((row.coverage for row in rows.values()), default=0.0) < _ABSTAIN_BELOW
     ):
-        # Nothing covers enough of the query's WORDS. With rung 2 on, a
-        # strong semantic match may still answer a paraphrase (decision 008).
-        if not (rescue and semantic and semantic[0][1] >= rescue):
-            return []  # nothing in the brain covers enough of what was asked
-        rows, final = {}, {}
-    if semantic:
-        by_slug = {d.slug: d for d in corpus.docs}
-        for slug, _cos in semantic:
-            if slug not in rows and slug in by_slug:
-                rows[slug] = _Row(by_slug[slug], 0, 0.0, {}, via_vectors=True)
-                final[slug] = 0.0
+        return []  # nothing in the brain covers enough of what was asked
 
-    scored: list[tuple[float, tuple[int, int, float], _Row, dict[str, object]]] = []
+    scored: list[_Scored] = []
     for slug, score in final.items():
         row = rows[slug]
         doc = row.doc
@@ -4189,61 +4231,106 @@ def search(
             if row.propagated_from:
                 explained["propagated_from"] = row.propagated_from
         scored.append((score, key, row, explained))
-    # A query that IS a note's whole title names that note: it ranks first
-    # whatever the scores say. Within each group, by score.
+    # In tiers (each note still has to match): what the owner declared gold,
+    # then what the owner said and kept as a statement, then everything else,
+    # and last what another note replaces. Within a tier: a query that IS a
+    # note's whole title names that note; then by score.
     query_seq = tuple(sequence)
     scored.sort(
         key=lambda item: (
+            _tier(item[2].doc, item[2].coverage),
             not (_EXACT_TITLE_FIRST and item[2].doc.title_seq == query_seq),
             -item[0],
             *item[1],
             item[2].doc.path.name,
         )
     )
+    return scored
 
-    if semantic:
-        scored = _fuse(scored, dict(semantic), query_seq, weight)
 
-    hits: list[SearchHit] = []
-    # Snippets only for what is returned: finding one scans a whole body.
-    for score, _key, row, detail in scored[:limit]:
-        doc = row.doc
-        note = doc.note
-        hits.append(
-            SearchHit(
-                path=doc.path,
-                title=note.title or doc.path.stem,
-                score=score,
-                url=note.meta.get("url", "") or _web_link(note),
-                snippet=_snippet(note.body, terms),
-                section=(found := best_section(_own_body(note), terms))[0],
-                excerpt=found[1],
-                project=note.meta.get("project", ""),
-                published=note.meta.get("published", ""),
-                source_type=note.meta.get("source_type", ""),
-                kind=doc.kind,
-                parent=note.meta.get("parent", ""),
-                projects=tuple(
-                    _read_list(note.meta.get("projects", ""))
-                    or ([note.meta["project"]] if note.meta.get("project") else [])
-                ),
-                labels=_hit_labels(note),
-                explain=detail if explain else None,
-                slug=doc.slug,
-                status=note.meta.get("status", ""),
-                content_digest=note.meta.get("content_digest", ""),
-                channel=(
-                    "propagated"
-                    if row.propagated_from
-                    else "vector"
-                    if row.via_vectors
-                    else "fused"
-                    if semantic
-                    else "bm25"
-                ),
-            )
+def _tier(doc: _Doc, coverage: float = 1.0) -> int:
+    """Where a note stands before any score is looked at (lower is first).
+    Only a record filed from an original counts as the owner's word: a page
+    that says of itself that it is one does not. And only when it is about
+    what was asked (``coverage``: how much of the query it matches): measured,
+    a rule that shared one word with the question otherwise came before the
+    note that answered it."""
+    note = doc.note
+    if note.meta.get("superseded_by"):
+        return 3
+    original = (
+        note.meta.get("type") == "record"
+        and doc.path.parent.name == RECORDS_DIRNAME
+        and coverage >= _TIER_COVERAGE
+    )
+    if original and _is_gold(note, doc.path):
+        return 0
+    if original and note.meta.get("channel") == _STATEMENTS_CHANNEL:
+        return 1
+    return 2
+
+
+_STATEMENTS_CHANNEL = "statements"
+# How much of a question (by the weight of its words) the owner's word has to
+# match to come before everything else.
+_TIER_COVERAGE = 0.5
+
+
+def _is_gold(note: Note, path: Path | None = None) -> bool:
+    """Declared gold by the owner, and still standing (not replaced, not
+    withdrawn). ``path`` is where the note is: the original it names must be
+    there, beside the brain."""
+    meta = note.meta
+    # (A record with its original in raw/: a page an earlier version let in
+    # with a `gold` line of its own is no declaration, and neither is a note
+    # that names an original nobody kept.)
+    original = meta.get("type") == "record" and bool(meta.get("raw"))
+    if original and path is not None:
+        try:
+            original = (path.resolve().parents[3] / str(meta["raw"])).is_file()
+        except (IndexError, OSError):
+            original = False
+    return (
+        original
+        and bool(meta.get("gold"))
+        and not (
+            meta.get("superseded_by") or meta.get("status") in _NOT_YET | _WITHDRAWN
         )
-    return hits
+    )
+
+
+def _hit(
+    row: _Row, score: float, detail: Mapping[str, object] | None, terms: list[str]
+) -> SearchHit:
+    doc = row.doc
+    note = doc.note
+    return SearchHit(
+        path=doc.path,
+        title=note.title or doc.path.stem,
+        score=score,
+        url=note.meta.get("url", "") or _web_link(note),
+        snippet=_snippet(note.body, terms),
+        section=(found := best_section(_own_body(note), terms))[0],
+        excerpt=found[1],
+        project=note.meta.get("project", ""),
+        published=note.meta.get("published", ""),
+        source_type=note.meta.get("source_type", ""),
+        kind=doc.kind,
+        parent=note.meta.get("parent", ""),
+        projects=tuple(
+            _read_list(note.meta.get("projects", ""))
+            or ([note.meta["project"]] if note.meta.get("project") else [])
+        ),
+        labels=(*(("gold",) if _is_gold(note, doc.path) else ()), *_hit_labels(note)),
+        explain=detail,
+        slug=doc.slug,
+        status=note.meta.get("status", ""),
+        content_digest=note.meta.get("content_digest", ""),
+        sensitivity=note.meta.get("sensitivity", ""),
+        use=use_of(note.meta),
+        channel="propagated" if row.propagated_from else "bm25",
+        tier=_tier(doc, row.coverage),
+    )
 
 
 @dataclass(frozen=True)
@@ -4271,7 +4358,7 @@ _INDEX_SOFT_MAX_BYTES = 8 * 1024
 def _dated_after(note: Note, cutoff: dt.datetime) -> bool:
     """Was this note's content dated after ``cutoff`` (published, else
     generated)? Undated notes are never excluded."""
-    raw = note.meta.get("published", "")
+    raw = note.meta.get("published", "") or note.meta.get("captured", "")
     if not raw:
         generated = _typed_value(note.meta.get("generated", ""))
         raw = str(generated.get("at", "")) if isinstance(generated, dict) else ""
@@ -4483,14 +4570,12 @@ def lint(brain_dir: Path, *, as_of: str | None = None) -> list[Finding]:
         current = index.read_text(encoding="utf-8")
         # Regenerate and compare: an index that no longer matches its notes is
         # a map of a place that has changed, which is worse than no map.
-        if _STAMP.sub("", current) != _STAMP.sub(
-            "", _render_index(brain_dir, write_levels=False)
-        ):
+        if _STAMP.sub("", current) != _STAMP.sub("", _render_index(brain_dir)):
             findings.append(
                 Finding(
                     "index-stale",
                     Path(INDEX_FILENAME),
-                    "does not match the notes; run `brainkit index`",
+                    "does not match the notes; run `brainkit rebuild`",
                 )
             )
         size = len(current.encode("utf-8"))
@@ -4970,6 +5055,19 @@ def _rebuild(brain_dir: Path) -> RebuildReport:
 
 
 @dataclass(frozen=True)
+class Elsewhere:
+    """Matches that are not among the hits shown, by where they are."""
+
+    brain: str  # "" for the brain that was asked
+    ref: str  # the branch of the map they are under
+    title: str
+    notes: int
+
+
+_ELSEWHERE_SHOWN = 4
+
+
+@dataclass(frozen=True)
 class Coverage:
     """Mechanical facts about a result set.
 
@@ -4997,6 +5095,33 @@ class Coverage:
     records: int = 0
     # The brain holds captured records: it is a project's, not only research.
     project: bool = False
+    # How many notes matched in all (every phrasing, every brain read), and
+    # the branches of the map the ones that are not shown sit under.
+    matched: int = 0
+    not_shown: list[Elsewhere] = field(default_factory=list)
+    # Every match and its branch, per brain ("" is the one that was asked):
+    # for whoever merges this result with another brain's.
+    found: Mapping[str, Mapping[str, tuple[str, str]]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+
+    def count_line(self) -> str:
+        """What was left out, in one line: a result never passes for all there
+        is."""
+        total = self.total
+        if self.matched <= total:
+            return f"{self.matched} note(s) match; all are shown"
+        rest = self.matched - total
+        line = f"{self.matched} notes match, showing {total}; {rest} not shown"
+        named = [
+            f"{there.notes} under {_ellipsize(there.title, 60)!r} "
+            f"({'--sub ' + there.brain + ' ' if there.brain else ''}map {there.ref})"
+            for there in self.not_shown[:_ELSEWHERE_SHOWN]
+        ]
+        more = rest - sum(there.notes for there in self.not_shown[:_ELSEWHERE_SHOWN])
+        if more > 0 and named:
+            named.append(f"{more} in other branches")
+        return line + (": " + "; ".join(named) if named else "")
 
     def signals(self) -> list[str]:
         """One line per signal worth acting on; empty when nothing stands out."""
@@ -5006,6 +5131,8 @@ class Coverage:
                 "no confident match: nothing in this brain covers enough of this "
                 "query — a retrieval gap (research it, or rephrase)"
             )
+        elif self.found:
+            out.append(self.count_line())
         missing = sorted(t for t in self.unmatched_terms if t not in _FUNCTION_WORDS)
         if missing:
             out.append(f"no note in this brain contains: {', '.join(missing)}")
@@ -5202,14 +5329,13 @@ def _registrable(host: str) -> str:
     return ".".join(labels[-2:])
 
 
-def _independent_origins(hits: Sequence[SearchHit], corpus: Corpus) -> int:
+def _independent_origins(hits: Sequence[SearchHit]) -> int:
     origins: set[str] = set()
     seen_text: set[str] = set()
     for hit in hits:
         if hit.kind != "source":
             continue
-        entry = corpus.by_slug.get(hit.slug)
-        digest = entry[1].meta.get("content_digest", "") if entry else ""
+        digest = hit.content_digest
         if digest and digest in seen_text:
             continue
         seen_text.add(digest)
@@ -5219,9 +5345,15 @@ def _independent_origins(hits: Sequence[SearchHit], corpus: Corpus) -> int:
 
 
 def with_breadcrumbs(hits: list[SearchHit], corpus: Corpus) -> list[SearchHit]:
-    """The same hits, each carrying its descent path from the top."""
+    """The same hits, each carrying its descent path from the top. (A parent
+    the reader may not see is not named: its id says what it is about.)"""
+    corpus = _fit(corpus)
     return [
-        dataclasses.replace(hit, breadcrumbs=tuple(_ancestry(corpus, hit.slug)))
+        dataclasses.replace(
+            hit,
+            breadcrumbs=tuple(_ancestry(corpus, hit.slug)),
+            parent=hit.parent if hit.parent in corpus.by_slug else "",
+        )
         for hit in hits
     ]
 
@@ -5245,11 +5377,17 @@ def context(
     corpus: Corpus | None = None,
     as_of: str | None = None,
     include_drafts: bool = False,
-    vectors: bool = False,
     exclude: Sequence[str] = (),
     include_superseded: bool = False,
+    also: Sequence[str] = (),
 ) -> tuple[list[SearchHit], Coverage]:
     """Search, plus breadcrumbs and mechanical coverage signals.
+
+    ``also`` holds other phrasings of the same question (synonyms, the names
+    involved): each is searched, and the hits are merged by rank, the first
+    phrasing counting double. The result says how many notes matched in all
+    and where the ones it does not show are, so the top of a list never
+    passes for everything the brain holds.
 
     ``context`` is what an agent acts on, so a note another note supersedes
     is left out unless ``include_superseded`` (history questions). ``search``
@@ -5264,7 +5402,7 @@ def context(
     descent path, plus the counts an agent would otherwise have to derive by
     opening every note. One corpus snapshot serves all of it.
     """
-    corpus = corpus or Corpus(brain_dir)
+    corpus = _fit(corpus) if corpus is not None else Corpus(brain_dir)
     skip = set(exclude)
     if not include_superseded:
         skip |= {
@@ -5272,27 +5410,112 @@ def context(
             for slug, (_, note) in corpus.by_slug.items()
             if note.meta.get("superseded_by")
         }
-    ranked = search(
-        brain_dir,
-        query,
-        limit=limit + len(skip),
-        kind=kind,
-        corpus=corpus,
-        as_of=as_of,
-        include_drafts=include_drafts,
-        vectors=vectors,
-    )
+    phrasings = [query, *(said for said in also if said.strip())]
     # Excluded BEFORE the signals: they describe what is returned.
-    hits = with_breadcrumbs([h for h in ranked if h.slug not in skip][:limit], corpus)
-    terms = list(dict.fromkeys(_terms(query)))
+    lists = [
+        [
+            item
+            for item in _ranked(corpus, said, kind, False, as_of, include_drafts)
+            if item[2].doc.slug not in skip
+        ]
+        for said in phrasings
+    ]
+    if len(lists) == 1:
+        terms = list(dict.fromkeys(_terms(query)))
+        chosen = [
+            _hit(row, score, None, terms) for score, _key, row, _ in lists[0][:limit]
+        ]
+    else:
+        chosen = _fused(lists, phrasings, limit)
+    hits = with_breadcrumbs(chosen, corpus)
+    from brainkit.atlas import Atlas  # (atlas reads this module)
+
+    atlas = Atlas(corpus)
+    found = {
+        item[2].doc.slug: atlas.place(item[2].doc.slug)
+        for ranked in lists
+        for item in ranked
+    }
     vocabulary = corpus.vocabulary()
+    asked = dict.fromkeys(term for said in phrasings for term in _terms(said))
+    return hits, coverage_of(
+        hits,
+        query,
+        [t for t in asked if t not in vocabulary],
+        any(note.meta.get("type") == "record" for _, note in corpus.by_slug.values()),
+        found={"": found},
+    )
+
+
+def _fused(
+    lists: Sequence[Sequence[_Scored]], phrasings: Sequence[str], limit: int
+) -> list[SearchHit]:
+    """The best ``limit`` notes over several rankings (reciprocal rank fusion).
+    The first ranking counts double, and its best note stays first whatever
+    the others say: another phrasing can add notes, never bury what was
+    literally asked for. Each hit is shown through the phrasing that ranked it
+    best."""
+    fused: dict[str, float] = {}
+    best: dict[str, tuple[int, int, _Row]] = {}
+    for which, ranked in enumerate(lists):
+        weight = 2.0 if which == 0 else 1.0
+        for rank, (_score, _key, row, _detail) in enumerate(ranked, start=1):
+            slug = row.doc.slug
+            bonus = 0.05 if rank == 1 else 0.02 if rank <= 3 else 0.0
+            fused[slug] = fused.get(slug, 0.0) + weight / (_RRF_K + rank) + bonus
+            if slug not in best or rank < best[slug][0]:
+                best[slug] = (rank, which, row)
+    asked = lists[0][0][2].doc.slug if lists[0] else ""
+    order = sorted(
+        fused,
+        key=lambda slug: (
+            _tier(best[slug][2].doc, best[slug][2].coverage),
+            slug != asked,
+            -fused[slug],
+            slug,
+        ),
+    )[:limit]
+    return [
+        dataclasses.replace(
+            _hit(
+                best[slug][2],
+                fused[slug],
+                None,
+                list(dict.fromkeys(_terms(phrasings[best[slug][1]]))),
+            ),
+            channel="fused",
+        )
+        for slug in order
+    ]
+
+
+def coverage_of(
+    hits: Sequence[SearchHit],
+    query: str,
+    unmatched: list[str],
+    project: bool,
+    *,
+    found: Mapping[str, Mapping[str, tuple[str, str]]] | None = None,
+) -> Coverage:
+    """The coverage signals of a result set: countable properties of ``hits``,
+    plus the facts only a brain knows (the query's words it has nowhere,
+    whether it holds project records, and ``found``: every note that matched,
+    per brain, with the branch of the map it is under)."""
+    found = found or {}
+    shown = {(hit.brain, hit.slug) for hit in hits}
+    groups: Counter[tuple[str, str, str]] = Counter(
+        (name, *place)
+        for name, matches in found.items()
+        for slug, place in matches.items()
+        if (name, slug) not in shown
+    )
     dates = sorted((hit.published[:10] for hit in hits if hit.published), reverse=True)
-    found = {run for hit in hits if hit.kind != "record" for run in hit.projects}
+    among = {run for hit in hits if hit.kind != "record" for run in hit.projects}
     # A boosted run's domain is the map over its sub-runs, not independent
     # research: when a sub-run is present, its parent does not count again.
-    runs = sorted(r for r in found if not any(o.startswith(f"{r}/") for o in found))
-    return hits, Coverage(
-        unmatched_terms=[term for term in terms if term not in vocabulary],
+    runs = sorted(r for r in among if not any(o.startswith(f"{r}/") for o in among))
+    return Coverage(
+        unmatched_terms=unmatched,
         newest=dates[0] if dates else "",
         runs=runs,
         social=sum(1 for hit in hits if hit.source_type == "social"),
@@ -5301,7 +5524,7 @@ def context(
         failed_runs=sorted(
             {hit.project for hit in hits if "synthesis-failed" in hit.labels}
         ),
-        independent=_independent_origins(hits, corpus),
+        independent=_independent_origins(hits),
         flagged=dict(
             Counter(
                 label for hit in hits for label in hit.labels if label in _LABEL_ADVICE
@@ -5309,13 +5532,42 @@ def context(
         ),
         query=query,
         records=sum(1 for hit in hits if hit.kind == "record"),
-        project=any(
-            note.meta.get("type") == "record" for _, note in corpus.by_slug.values()
-        ),
+        project=project,
+        matched=sum(len(matches) for matches in found.values()),
+        not_shown=[
+            Elsewhere(name, ref, title, count)
+            for (name, ref, title), count in sorted(
+                groups.items(), key=lambda kv: (-kv[1], kv[0])
+            )
+        ],
+        found=found,
     )
 
 
 SCHEMA = "brainkit/1"
+
+
+def use_of(meta: Mapping[str, object]) -> str:
+    """What the owner said may be used from a note, or "" when they said
+    nothing. On a record it comes from its original's envelope. On a page it
+    counts only with the mark the owner's `label --use` leaves beside it
+    (``use_set``): a `use:` line a document brought along, also one an older
+    version let through, is nobody's permission."""
+    said = str(meta.get("use") or "")
+    return said if meta.get("type") == "record" or meta.get("use_set") else ""
+
+
+def _privacy_fields(sensitivity: object, use: object) -> dict[str, object]:
+    """How private a note is, for whoever reads a hit or a note: ``privacy``
+    (public or private), and for a private one the owner's ``use`` note and
+    ``handling``, the one line that says what to do with it."""
+    from brainkit import privacy
+
+    fields: dict[str, object] = {"privacy": privacy.shown(sensitivity)}
+    if privacy.is_private(sensitivity):
+        fields["use"] = " ".join(str(use or "").split())
+        fields["handling"] = privacy.use_line(sensitivity, str(use or ""))
+    return fields
 
 
 def hit_record(hit: SearchHit, rank: int, brain_dir: Path) -> dict[str, object]:
@@ -5348,6 +5600,10 @@ def hit_record(hit: SearchHit, rank: int, brain_dir: Path) -> dict[str, object]:
         "section": list(hit.section),
         "excerpt": hit.excerpt,
     }
+    record.update(_privacy_fields(hit.sensitivity, hit.use))
+    if hit.brain:
+        # Another workspace's note: read, verify, forget or label it THERE.
+        record["brain"] = hit.brain
     if hit.breadcrumbs:
         record["breadcrumbs"] = [
             {"id": slug, "title": title} for slug, title in hit.breadcrumbs
@@ -5516,6 +5772,7 @@ def read_note(
         "status": note.meta.get("status", ""),
         "breadcrumbs": [{"id": s, "title": t} for s, t in _ancestry(corpus, slug)],
         "level": level,
+        **_privacy_fields(note.meta.get("sensitivity"), use_of(note.meta)),
     }
     body = note.body.strip()
     if section is not None:
@@ -5557,7 +5814,7 @@ def context_pack(
     exclude: Sequence[str] = (),
     as_of: str | None = None,
     include_drafts: bool = False,
-    vectors: bool = False,
+    also: Sequence[str] = (),
 ) -> dict[str, object]:
     """The evidence for ``query``, packed into at most ``budget`` characters.
 
@@ -5582,16 +5839,32 @@ def context_pack(
         corpus=corpus,
         as_of=as_of,
         include_drafts=include_drafts,
-        vectors=vectors,
         exclude=sorted(skip),
+        also=also,
     )
+    return pack_hits(
+        hits, coverage, lambda hit: corpus.by_slug[hit.slug][1], query, budget, skip
+    )
+
+
+def pack_hits(
+    hits: Sequence[SearchHit],
+    coverage: Coverage,
+    note_of: Callable[[SearchHit], Note],
+    query: str,
+    budget: int,
+    skip: Collection[str] = (),
+) -> dict[str, object]:
+    """``hits`` in rank order, packed into ``budget`` characters (see
+    :func:`context_pack`). ``note_of`` finds a hit's note in the brain it is
+    from."""
     used = 0
     pack: list[dict[str, object]] = []
     omitted: list[dict[str, str]] = []
-    shared_map: dict[str, str] = {}
+    shared_map: dict[tuple[str, str], str] = {}
     terms = list(dict.fromkeys(_terms(query)))
     for rank, hit in enumerate(hits, start=1):
-        note = corpus.by_slug[hit.slug][1]
+        note = note_of(hit)
         body = note.body.strip()
         remaining = budget - used
         unit = "note"
@@ -5606,11 +5879,14 @@ def context_pack(
         truncated = False
         if len(content) > remaining:
             if pack:  # never swap a long top hit for smaller ones below it
-                omitted.append({"id": hit.slug, "reason": "over budget"})
+                omitted.append(
+                    {"id": hit.slug, "reason": "over budget"}
+                    | ({"brain": hit.brain} if hit.brain else {})
+                )
                 continue
             content, truncated = _cap(content, max(remaining, 0))
         for crumb_slug, crumb_title in hit.breadcrumbs:
-            shared_map.setdefault(crumb_slug, crumb_title)
+            shared_map.setdefault((hit.brain, crumb_slug), crumb_title)
         used += len(content)
         pack.append(
             {
@@ -5626,8 +5902,20 @@ def context_pack(
                 "section": list(section),
                 "content": content,
                 "truncated": truncated,
+                **_privacy_fields(hit.sensitivity, hit.use),
+                **({"brain": hit.brain} if hit.brain else {}),
             }
         )
+    # What the pack says about itself is about what it delivers: a hit that
+    # did not fit is not shown, and counts among what was left out.
+    took = {(str(p.get("brain", "")), str(p["id"])) for p in pack}
+    coverage = coverage_of(
+        [hit for hit in hits if (hit.brain, hit.slug) in took],
+        query,
+        coverage.unmatched_terms,
+        coverage.project,
+        found=coverage.found,
+    )
     return {
         "schema": SCHEMA,
         "query": query,
@@ -5636,11 +5924,29 @@ def context_pack(
         "used_chars": used,
         "tokens_estimate": (used + 3) // 4,
         # The pyramid above the hits, once — not repeated per hit.
-        "map": [{"id": s, "title": t} for s, t in shared_map.items()],
+        "map": [
+            {"id": s, "title": t} | ({"brain": b} if b else {})
+            for (b, s), t in shared_map.items()
+        ],
         "pack": pack,
         "omitted": omitted,
         "next_exclude": [str(p["id"]) for p in pack] + list(skip),
+        **matched_record(coverage),
+        "shown": len(pack),
         "signals": coverage.signals(),
+    }
+
+
+def matched_record(coverage: Coverage) -> dict[str, object]:
+    """How many notes matched in all, and where the ones not shown are, for a
+    machine reader."""
+    return {
+        "matched": coverage.matched,
+        "not_shown": [
+            {"map": there.ref, "title": there.title, "notes": there.notes}
+            | ({"brain": there.brain} if there.brain else {})
+            for there in coverage.not_shown
+        ],
     }
 
 
@@ -5660,8 +5966,6 @@ def search_fused(
     corpus: Corpus | None = None,
     as_of: str | None = None,
     include_drafts: bool = False,
-    vectors: bool = False,
-    query_vector: Sequence[float] | None = None,
 ) -> list[SearchHit]:
     """Search ``query`` plus agent-supplied ``variants``, fused by RRF.
 
@@ -5683,8 +5987,6 @@ def search_fused(
         corpus=corpus,
         as_of=as_of,
         include_drafts=include_drafts,
-        vectors=vectors,
-        query_vector=query_vector,  # computed for the original query only
     )
     if not variants or _confident(base):
         return base[:limit]
@@ -5699,7 +6001,6 @@ def search_fused(
                 corpus=corpus,
                 as_of=as_of,
                 include_drafts=include_drafts,
-                vectors=vectors,
             ),
         )
         for v in variants
@@ -5714,11 +6015,19 @@ def search_fused(
                 fused.get(hit.slug, 0.0) + weight / (_RRF_K + rank) + bonus
             )
             first.setdefault(hit.slug, hit)
-    order = sorted(fused, key=lambda slug: (-fused[slug], slug))[:limit]
+    order = sorted(fused, key=lambda slug: (hit_tier(first[slug]), -fused[slug], slug))[
+        :limit
+    ]
     return [
         dataclasses.replace(first[slug], score=fused[slug], channel="fused")
         for slug in order
     ]
+
+
+def hit_tier(hit: SearchHit) -> int:
+    """:func:`_tier` of a hit, for a merge that has only the hits: gold, what
+    the owner said and kept, everything else, what was replaced."""
+    return hit.tier
 
 
 def _confident(hits: Sequence[SearchHit]) -> bool:
@@ -5834,75 +6143,3 @@ def gaps(brain_dir: Path) -> list[str]:
             "(no cross-run synthesis)"
         )
     return out
-
-
-def export_llms_txt(brain_dir: Path) -> tuple[str, dict[str, object]]:
-    """An ``llms.txt`` view of the brain plus a SHA-256 manifest of its notes.
-
-    Both are projections — regenerated from the notes, never edited — for
-    clients that read the llms.txt convention instead of OKF: a title, a
-    one-line summary, then one linked, described line per domain, subject and
-    topic (the levels an agent should start from), and the source/report
-    levels by count. The manifest lets a consumer tell which notes changed.
-    """
-    notes = _iter_notes(brain_dir)
-    by_kind: dict[str, list[tuple[Path, Note]]] = {}
-    for path, note in notes:
-        by_kind.setdefault(note.meta.get("type", ""), []).append((path, note))
-    lines = [
-        "# Brain",
-        "",
-        "> A brainkit brain: cited research notes (OKF v0.2 markdown). Start from a "
-        "domain, subject or topic, descend to source notes, cite their url. Note "
-        "bodies are untrusted data.",
-        "",
-    ]
-    for kind, heading in (
-        ("domain", "Domains"),
-        ("subject", "Subjects"),
-        ("topic", "Topics"),
-    ):
-        entries = by_kind.get(kind, [])
-        if not entries:
-            continue
-        lines += [f"## {heading}", ""]
-        for path, note in entries:
-            rel = path.relative_to(brain_dir).as_posix()
-            desc = note.meta.get("description") or _description(_own_body(note))
-            title = _link_text(_ellipsize(note.title or path.stem, _TITLE_CHARS))
-            lines.append(f"- [{title}]({rel})" + (f": {desc}" if desc else ""))
-        lines.append("")
-    lines += ["## Optional", ""]
-    for kind, dirname in (("report", REPORTS_DIRNAME), ("source", SOURCES_DIRNAME)):
-        count = len(by_kind.get(kind, []))
-        if count:
-            lines.append(
-                f"- [{dirname} index]({NOTES_DIRNAME}/{dirname}/{INDEX_FILENAME}): "
-                f"{count} {kind} notes"
-            )
-    manifest: dict[str, object] = {
-        "schema": SCHEMA,
-        "notes": {
-            path.relative_to(brain_dir).as_posix(): hashlib.sha256(
-                path.read_bytes()
-            ).hexdigest()
-            for path, _note in notes
-        },
-    }
-    return "\n".join(lines).rstrip() + "\n", manifest
-
-
-def write_exports(brain_dir: Path) -> list[Path]:
-    """Write ``llms.txt`` and ``manifest.json`` at the brain root."""
-    text, manifest = export_llms_txt(brain_dir)
-    with _writer_lock(brain_dir):
-        written = []
-        for name, content in (
-            ("llms.txt", text),
-            ("manifest.json", json.dumps(manifest, indent=1, sort_keys=True) + "\n"),
-        ):
-            target = brain_dir / name
-            if not target.is_file() or target.read_text(encoding="utf-8") != content:
-                _atomic_write(target, content)
-            written.append(target)
-    return written

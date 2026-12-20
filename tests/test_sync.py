@@ -92,11 +92,22 @@ OWN = (
 )
 
 
+def _own(root: Path) -> dict[str, str]:
+    """What this machine owns, as it is. Not its card: that says when it last
+    synced, so it differs after every sync."""
+    tree = _tree(root, *OWN)
+    tree.pop("state/testbox/machine.json", None)
+    # (And not what brainkit itself keeps beside the bundle: a lock, and the
+    # file that says whose copy this folder is.)
+    tree.pop("brain/.brainkit/job.lock", None)
+    return tree
+
+
 def _fill_mirror(ws: Workspace) -> None:
     _write(ws.inbox / "b1" / "c.md", "captured here\n")
     _write(ws.sessions / "testbox/claude-code/mine.jsonl", "{}\n")
     _write(ws.state / "jobs.json", "{}\n")
-    _write(ws.bundle / ".brainkit/vectors.bin", "the local index\n")
+    _write(ws.bundle / ".brainkit/index.bin", "the local index\n")
     _write(ws.root / "scratch.txt", "not brainkit's\n")
 
 
@@ -321,7 +332,7 @@ def test_first_sync_pushes_what_it_owns_and_pulls_what_the_writer_owns(
     writer, mirror = pair
     _fill_writer(writer.root)
     _fill_mirror(mirror)
-    own = _tree(mirror.root, *OWN)
+    own = _own(mirror.root)
     theirs = _tree(writer.root)
 
     report = sync.sync(mirror)
@@ -350,7 +361,7 @@ def test_first_sync_pushes_what_it_owns_and_pulls_what_the_writer_owns(
         assert not (mirror.root / rel).exists(), rel
     # What this machine owns is where it was, plus the identity it now has...
     identity = "state/testbox/identity.json"
-    after = _tree(mirror.root, *OWN)
+    after = _own(mirror.root)
     assert json.loads(after.pop(identity))["machine"] == "testbox"
     assert after == own
     # ...and has arrived on the writer, which lost nothing.
@@ -360,6 +371,7 @@ def test_first_sync_pushes_what_it_owns_and_pulls_what_the_writer_owns(
         "sessions/testbox/claude-code/mine.jsonl",
         "state/testbox/jobs.json",
         identity,
+        "state/testbox/machine.json",  # its card: where the others find it
     ):
         assert arrived.pop(rel) == _tree(mirror.root)[rel], rel
     assert arrived == theirs
@@ -382,7 +394,7 @@ def test_pull_deletes_what_the_writer_deleted_and_nothing_else(
     _fill_mirror(mirror)
     sync.sync(mirror)
     _write(mirror.root / "inbox/other/kept.md", "not this machine's, not pulled\n")
-    own = _tree(mirror.root, *OWN)
+    own = _own(mirror.root)
 
     (writer.root / "brain/notes/a.md").unlink()
     (writer.root / "sessions/hub/claude-code/s1.jsonl").unlink()
@@ -402,7 +414,7 @@ def test_pull_deletes_what_the_writer_deleted_and_nothing_else(
     assert _tree(mirror.root, "brain/notes/") == {
         "brain/notes/deep/b.md": "B, rewritten on the writer\n"
     }
-    assert _tree(mirror.root, *OWN) == own
+    assert _own(mirror.root) == own
 
 
 def test_pull_spares_own_subtrees_when_the_writer_has_no_such_folder(
@@ -412,9 +424,9 @@ def test_pull_spares_own_subtrees_when_the_writer_has_no_such_folder(
     ``state/`` or ``inbox/`` on the writer here."""
     writer, mirror = pair
     _fill_mirror(mirror)
-    own = _tree(mirror.root, *OWN)
+    own = _own(mirror.root)
     sync._pull(mirror, "", f"{writer.root}/", sync._run)
-    assert _tree(mirror.root, *OWN) == own
+    assert _own(mirror.root) == own
 
 
 def test_push_never_deletes_on_the_peer(pair: tuple[Workspace, Workspace]) -> None:
@@ -422,6 +434,7 @@ def test_push_never_deletes_on_the_peer(pair: tuple[Workspace, Workspace]) -> No
     _fill_mirror(mirror)
     sync.sync(mirror)
     before = _tree(writer.root)
+    card = "state/testbox/machine.json"
 
     shutil.rmtree(mirror.inbox / "b1")
     (mirror.sessions / "testbox/claude-code/mine.jsonl").unlink()
@@ -430,8 +443,10 @@ def test_push_never_deletes_on_the_peer(pair: tuple[Workspace, Workspace]) -> No
     _write(mirror.root / "inbox/stranger/s.md", "not this machine's to push\n")
     sync.sync(mirror)
 
-    expected = {**before, "inbox/testbox/b2/d.md": "a second capture\n"}
-    assert _tree(writer.root) == expected
+    after = _tree(writer.root)
+    # (The card is sent again: it now says when this machine last synced.)
+    assert json.loads(after.pop(card))["synced_at"] and before.pop(card)
+    assert after == {**before, "inbox/testbox/b2/d.md": "a second capture\n"}
 
 
 def test_a_failed_push_stops_before_the_pull(pair: tuple[Workspace, Workspace]) -> None:
@@ -451,16 +466,19 @@ def test_a_remote_peer_gets_the_same_rules_over_ssh(tmp_path: Path) -> None:
     report = sync.sync(mirror, run=hub)
     assert (report.pushed, report.pulled) == (["inbox", "state"], True)
     here, there = f"{mirror.root}/", f"{REMOTE}/"
+    facts = [
+        *("rsync", "-rlt", *RSH),
+        "--include=/brainkit.toml",
+        "--include=/state/",
+        "--include=/state/testbox/",
+        "--include=/state/testbox/identity.json",
+        *("--include=/state/*/", "--include=/state/*/machine.json"),
+        *("--include=/.brainkit/", "--include=/.brainkit/whoami.json"),
+        "--exclude=*",
+        *(there, f"{mirror.local}/sync/peer/"),
+    ]
     assert hub.calls == [
-        [
-            *("rsync", "-rlt", *RSH),
-            "--include=/brainkit.toml",
-            "--include=/state/",
-            "--include=/state/testbox/",
-            "--include=/state/testbox/identity.json",
-            "--exclude=*",
-            *(there, f"{mirror.local}/sync/peer/"),
-        ],
+        facts,
         [
             *("rsync", "-rlt", *RSH, "--partial", "--exclude=.*.tmp-*"),
             *("--include=/inbox/", "--include=/inbox/testbox/", "--exclude=/inbox/*"),
@@ -468,6 +486,8 @@ def test_a_remote_peer_gets_the_same_rules_over_ssh(tmp_path: Path) -> None:
             "--exclude=/*",
             *(here, there),
         ],
+        # (The peer's profile once more, just before anything is replaced.)
+        facts,
         [
             *("rsync", "-rlt", *RSH, "--delete", "--delay-updates", "--partial"),
             "--exclude=.*.tmp-*",
@@ -476,11 +496,15 @@ def test_a_remote_peer_gets_the_same_rules_over_ssh(tmp_path: Path) -> None:
             "--exclude=/state/testbox/",
             *("--include=/brain/", "--include=/raw/", "--include=/dreams/"),
             *("--include=/eval/", "--include=/sessions/", "--include=/state/"),
-            *("--include=/brainkit.toml", "--include=/RULES.md"),
+            # (Not the profile: it is put in place last, from what was fetched.)
+            "--include=/RULES.md",
             "--exclude=/*",
             *(there, here),
         ],
     ]
+    assert (mirror.root / "brainkit.toml").read_text("utf-8") == (
+        '[sync]\nwriter = "hub"\n'
+    )
 
 
 # --- a mirror: local edits ---------------------------------------------------
@@ -500,7 +524,7 @@ def test_local_edits_are_set_aside_before_the_pull_replaces_them(
     (mirror.root / "RULES.md").unlink()  # gone is not an edit; the pull restores it
     os.utime(mirror.root / "brain/notes/deep/b.md", (1_000_000_000, 1_000_000_000))
     # Never transferred, so never at risk and never reported:
-    _write(mirror.root / "brain/.brainkit/vectors.bin", "the local index\n")
+    _write(mirror.root / "brain/.brainkit/index.bin", "the local index\n")
     _write(mirror.root / "brain/notes/.n.md.tmp-3", "half written\n")
     _write(mirror.root / "brain/.build.tmp-3/part.md", "half built\n")
     _write(mirror.root / "brain/notes/.~tmp~/a.md", "rsync's own leftovers\n")
@@ -521,8 +545,10 @@ def test_local_edits_are_set_aside_before_the_pull_replaces_them(
     for rel in ("brain/notes/a.md", "brainkit.toml", "RULES.md"):
         assert (mirror.root / rel).read_bytes() == (writer.root / rel).read_bytes()
     assert not (mirror.root / "eval/mine.yaml").exists()
-    assert _tree(mirror.root, "brain/.brainkit/", "brain/notes/.n", "brain/.build") == {
-        "brain/.brainkit/vectors.bin": "the local index\n",
+    assert _tree(
+        mirror.root, "brain/.brainkit/i", "brain/notes/.n", "brain/.build"
+    ) == {
+        "brain/.brainkit/index.bin": "the local index\n",
         "brain/notes/.n.md.tmp-3": "half written\n",
         "brain/.build.tmp-3/part.md": "half built\n",
     }
@@ -644,7 +670,7 @@ def test_forward_notes_stages_pushes_and_asks_the_writer_to_ingest(
         0,
         "filed 2 notes\n",
     )
-    assert hub.kinds == ["push", "ssh", "fetch", "push", "pull"]
+    assert hub.kinds == ["push", "ssh", "fetch", "push", "fetch", "pull"]
     assert hub.calls[0] == [
         *("rsync", "-rlt", *RSH, "--partial", "--exclude=.*.tmp-*"),
         *("--include=/inbox/", "--include=/inbox/testbox/", "--exclude=/inbox/*"),
@@ -796,7 +822,7 @@ def test_a_remote_peer_end_to_end_through_a_stand_in_ssh(
     extra = f"remote_command = {json.dumps(str(brainkit))}\n"
     mirror = _mirror(tmp_path / "remote" / "acme", f"hub:{writer.root}", extra)
     _fill_mirror(mirror)
-    own = _tree(mirror.root, *OWN)
+    own = _own(mirror.root)
 
     assert sync.reachable(mirror) == ""
     report = sync.sync(mirror)
@@ -804,7 +830,7 @@ def test_a_remote_peer_end_to_end_through_a_stand_in_ssh(
     assert (mirror.root / "brain/notes/a.md").read_text(encoding="utf-8") == "A\n"
     assert not (mirror.root / "unlisted.txt").exists()
     assert (writer.root / "inbox/testbox/b1/c.md").is_file()
-    assert {**_tree(mirror.root, *OWN), **own} == _tree(mirror.root, *OWN)
+    assert {**_own(mirror.root), **own} == _own(mirror.root)
 
     note = _write(tmp_path / "note.md", "# hello\n")
     assert sync.forward_notes(mirror, note, namespace="research") == (

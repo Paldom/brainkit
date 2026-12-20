@@ -162,7 +162,7 @@ class TestLinks:
 
     def test_link_to_a_level_index_is_navigation(self, tmp_path: Path) -> None:
         brain, topic, _source = self._brain(tmp_path)
-        topic.write_text(topic.read_text() + "\n- [all](../sources/index.md)\n")
+        topic.write_text(topic.read_text() + "\n- [all](../../index.md)\n")
         assert [f for f in lint(brain) if f.check == "dead-link"] == []
 
     def test_brain_path_with_dotdot_keeps_edges(self, tmp_path: Path) -> None:
@@ -366,6 +366,8 @@ class TestPhase2Review:
         ingest_research_project(_run(tmp_path, "r", {}), brain)
         assert main(["--brain", str(brain), "lint", "--as-of", "soon"]) == 1
         assert "Error:" in capsys.readouterr().err
+        assert main(["--brain", str(brain), "search", "x", "--as-of", "soon"]) == 1
+        assert "Error:" in capsys.readouterr().err
 
     def test_json_errors_are_json(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -382,7 +384,7 @@ class TestPhase2Review:
         brain = tmp_path / "brain"
         ingest_research_project(_run(tmp_path, "r", {}), brain)
         with _held_lock(brain):
-            assert main(["--brain", str(brain), "index"]) == 1
+            assert main(["--brain", str(brain), "rebuild"]) == 1
         assert "being written" in capsys.readouterr().err
 
     def test_search_json_carries_breadcrumbs(

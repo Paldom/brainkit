@@ -1,9 +1,8 @@
 """Doctor: what is wrong with this machine's setup, and what to do about it.
 
-``brainkit doctor`` answers "why is my brain not syncing, capturing or
-compiling here?" by looking: at the configuration, at which programs are on
-PATH, at a few files, and (through one injectable ``run``) at what ``ssh`` and
-``git`` say.
+``brainkit doctor`` answers "why is my brain not syncing or capturing here?"
+by looking: at the configuration, at which programs are on PATH, at a few
+files, and (through one injectable ``run``) at what ``ssh`` and ``git`` say.
 
 **Read-only.** A check never installs, edits, repairs or deletes anything, and
 never runs a command that changes state. Each returns a :class:`Check` whose
@@ -36,19 +35,23 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from brainkit import __version__, jobs, links, sync, targets
+from brainkit import __version__, jobs, links, machines, subs, sync, targets
 from brainkit.workspace import (
     LOCAL_DIRNAME,
     LOCAL_FILENAME,
     MACHINE_CONFIG_FILENAME,
+    MACHINE_ID_FILENAME,
     PROFILE_FILENAME,
+    STATE_DIRNAME,
     ConfigError,
     Workspace,
     config_dir,
+    load_registry,
     machine_config,
     machine_name,
 )
 from brainkit.workspace import origin as workspace_origin
+from brainkit.workspace import role_conflict as workspace_conflict
 
 GIB = 1024**3
 MAX_CLOCK_SKEW = 120  # seconds between this machine and the peer
@@ -150,23 +153,130 @@ def check_machine() -> Check:
 
 def check_workspace(ws: Workspace | None) -> list[Check]:
     if ws is None:
-        return [Check("workspace", "info", "no workspace here (run `brainkit init`)")]
+        # (Which ones this machine knows: what a repository can be linked to.)
+        known = [
+            Check("workspace", "info", f"known here: {name} at {root}")
+            for name, root in sorted(load_registry().items())
+            if (root / PROFILE_FILENAME).is_file()
+        ]
+        return [
+            Check("workspace", "info", "no workspace here (run `brainkit setup`)"),
+            *known,
+        ]
     fix = f"edit {ws.root / PROFILE_FILENAME} or {_LOCAL_TOML}"
     problems = [Check("workspace", "fail", text, fix) for text in ws.problems()]
     return [Check("workspace", "info" if problems else "ok", str(ws.root)), *problems]
 
 
+def _named() -> bool:
+    """Whether this machine's name is pinned, not taken from its host name."""
+    try:
+        table = machine_config().get("machine")
+    except ConfigError:
+        return False
+    pinned = isinstance(table, Mapping) and bool(table.get("name"))
+    return pinned or bool(os.environ.get("BRAINKIT_MACHINE"))
+
+
+def _own_id() -> str:
+    """This machine's id, when it has one (looked at, never made: doctor
+    writes nothing)."""
+    try:
+        return (config_dir() / MACHINE_ID_FILENAME).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def check_role(ws: Workspace) -> Check:
+    term = f", term {ws.term}" if ws.term else ""
     if ws.is_writer:
-        return Check("role", "ok", "writer")
+        return Check("role", "ok", f"writer{term}")
     if ws.peer:
-        return Check("role", "ok", f"mirror of {ws.writer}")
+        return Check("role", "ok", f"mirror of {ws.writer}{term}")
+    # The writer's state folder is on every mirror too: it arrives with each
+    # pull. Here it did not come that way (this copy never pulled anything),
+    # and no card says it is another machine's.
+    card = machines.read_card(ws.root / STATE_DIRNAME / ws.writer / sync.CARD_FILENAME)
+    here = (
+        (ws.root / STATE_DIRNAME / ws.writer).is_dir()
+        and not sync._manifest_path(ws).is_file()
+        and (card is None or card.id == _own_id())
+    )
+    if here and not _named() and card is None:
+        # Nothing proves whose state that is (the writer kept no card): say
+        # both things it can be, and what to do in each case.
+        path = config_dir() / MACHINE_CONFIG_FILENAME
+        return Check(
+            "role",
+            "fail",
+            f"mirror of {ws.writer}, with no peer to sync with. This machine "
+            f"({ws.machine}) is named after its host name, which changes: if it "
+            f"IS {ws.writer}, its name moved",
+            f'if this machine is {ws.writer}: [machine] name = "{ws.writer}" in '
+            f'{path}; if it is another machine: set [sync] peer = "host:path" in '
+            f"{_LOCAL_TOML}",
+        )
+    if here and not _named():
+        # The writer's own card carries this machine's id: it IS the writer,
+        # under a name that changed.
+        path = config_dir() / MACHINE_CONFIG_FILENAME
+        return Check(
+            "role",
+            "fail",
+            f"mirror of {ws.writer}, with no peer to sync with; but "
+            f"{ws.writer}'s own state is on this disk, and this machine "
+            f"({ws.machine}) is named after its host name, which changes: it "
+            f"probably is {ws.writer}",
+            f'pin the name: [machine] name = "{ws.writer}" in {path}',
+        )
     return Check(
         "role",
         "fail",
         f"mirror of {ws.writer}, with no peer to sync with",
         f'set [sync] peer = "host:path" in {_LOCAL_TOML}',
     )
+
+
+def check_roster(ws: Workspace) -> list[Check]:
+    """Who else has a copy, and what the copies disagree about."""
+    cards = machines.roster(ws)
+    checks: list[Check] = []
+    clash = workspace_conflict(ws.root)
+    if clash:
+        checks.append(
+            Check(
+                "machines",
+                "fail",
+                str(clash["text"]),
+                "on the machine that should write: brainkit role writer --force --yes",
+            )
+        )
+    mine = [card for card in cards if card.name == ws.machine]
+    twins = [
+        card.name
+        for card in cards
+        if mine and card.name != ws.machine and card.id and card.id == mine[0].id
+    ]
+    if twins:
+        checks.append(
+            Check(
+                "machines",
+                "warn",
+                f"this machine has also been here as {', '.join(twins)} (its "
+                "name changed): job history under the other name is not used",
+                f"keep one name: [machine] name in "
+                f"{config_dir() / MACHINE_CONFIG_FILENAME}",
+            )
+        )
+    others = [card for card in cards if card.name != ws.machine]
+    if others:
+        listed = ", ".join(
+            f"{card.name} ({'writer' if card.name == ws.writer else 'mirror'}, "
+            f"here {machines.ago(card.seen_at) or 'at an unknown time'})"
+            for card in others
+        )
+        checks.append(Check("machines", "info", listed))
+    return checks
 
 
 def _program(name: str, needed: str) -> Check:
@@ -484,6 +594,22 @@ def check_links(ws: Workspace) -> list[Check]:
     return checks
 
 
+def check_subs(ws: Workspace) -> list[Check]:
+    """Whether each sub-brain the profile names can be read on this machine."""
+    return [
+        Check(f"sub:{sub.name}", "ok", str(sub.ws.root))
+        if sub.ws is not None
+        else Check(
+            f"sub:{sub.name}",
+            "info",
+            f"not read here: {sub.problem}",
+            f"join it on this machine (`brainkit setup {sub.name} --join …`) or "
+            "take it out of [subs] in the profile",
+        )
+        for sub in subs.declared(ws)
+    ]
+
+
 def check_targets(ws: Workspace, run: Run = _run) -> list[Check]:
     """What updating the declared targets, and researching for them, needs."""
     found = targets.load(ws)
@@ -602,6 +728,7 @@ def check(
     return [
         *checks,
         check_role(ws),
+        *check_roster(ws),
         *check_programs(ws),
         *check_peer(ws, run, deep=deep),
         *check_git_policy(ws, run, deep=deep),
@@ -612,6 +739,7 @@ def check(
         *check_repos(ws),
         *check_targets(ws, run),
         *check_links(ws),
+        *check_subs(ws),
         check_scheduler(ws, home),
         *check_jobs(ws),
         check_disk(ws),

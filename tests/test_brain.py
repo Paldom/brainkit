@@ -12,6 +12,8 @@ from conftest import notes_in
 from brainkit import parse_note
 from brainkit.brain import (
     IngestReport,
+    _description,
+    _own_body,
     build_index,
     ingest_research_project,
     search,
@@ -85,9 +87,10 @@ class TestIngest:
         assert "## Topics" in index
         assert "ai agents" in index
         assert "https://arxiv.test/abs/1" not in index  # sources live one hop down
-        sources_index = (brain / "notes" / "sources" / "index.md").read_text()
-        assert "https://arxiv.test/abs/1" not in sources_index  # links are paths
-        assert "Agent safety paper" in sources_index
+        assert "Agent safety paper" not in index
+        # ... and are walked with the map, not read from a listing file.
+        assert "`notes/sources/` — 2 notes" in index
+        assert not (brain / "notes" / "sources" / "index.md").exists()
 
     def test_reingest_is_idempotent(self, tmp_path: Path) -> None:
         project = make_project(tmp_path)
@@ -119,9 +122,8 @@ class TestIngest:
         meta = parse_note(sources[0].read_text(encoding="utf-8")).meta
         assert json.loads(meta["topics"]) == ["topic one", "topic two"]
 
-        # one note, listed once, claimed by both topics via its frontmatter
-        sources_index = (brain / "notes" / "sources" / "index.md").read_text()
-        assert sources_index.count("Shared doc") == 1
+        # one note, claimed by both topics via its frontmatter
+        assert "Shared doc" in sources[0].read_text(encoding="utf-8")
 
     def test_material_without_url_or_body_is_skipped(self, tmp_path: Path) -> None:
         materials = {
@@ -170,9 +172,14 @@ class TestIndexAndSearch:
         project = make_project(tmp_path)
         brain = tmp_path / "brain"
         ingest_research_project(project, brain)
-        index = (brain / "notes" / "sources" / "index.md").read_text(encoding="utf-8")
-        assert "— Reddit says agents rock." in index
-        assert "— Formal analysis of agent runtime safety" in index
+        said = {
+            _description(_own_body(parse_note(path.read_text(encoding="utf-8"))))
+            for path in notes_in(brain / "notes" / "sources")
+        }
+        assert "Reddit says agents rock." in said
+        assert any(
+            d.startswith("Formal analysis of agent runtime safety") for d in said
+        )
 
     def test_index_description_skips_headings_images_and_truncates(
         self, tmp_path: Path
@@ -191,16 +198,19 @@ class TestIndexAndSearch:
         project = make_project(tmp_path, materials=materials)
         brain = tmp_path / "brain"
         ingest_research_project(project, brain)
-        index = (brain / "notes" / "sources" / "index.md").read_text(encoding="utf-8")
-        noisy_line = next(line for line in index.splitlines() if "Noisy page" in line)
+        described = {
+            note.title: _description(_own_body(note))
+            for note in (
+                parse_note(path.read_text(encoding="utf-8"))
+                for path in notes_in(brain / "notes" / "sources")
+            )
+        }
+        noisy_line = described["Noisy page"]
         assert "Page heading" not in noisy_line
         assert "![banner]" not in noisy_line
-        assert "— word word" in noisy_line
+        assert noisy_line.startswith("word word")
         assert noisy_line.endswith("…")
-        heading_only = next(
-            line for line in index.splitlines() if "Heading only" in line
-        )
-        assert "—" not in heading_only  # no prose -> no description
+        assert described["Heading only"] == ""  # no prose -> no description
 
     def test_search_ranks_and_cites(self, tmp_path: Path) -> None:
         project = make_project(tmp_path)
@@ -296,11 +306,11 @@ class TestCli:
         out = capsys.readouterr().out
         assert "<https://arxiv.test/abs/1>" in out
 
-        assert main(["--brain", brain, "list"]) == 0
+        assert main(["--brain", brain, "map"]) == 0
         out = capsys.readouterr().out
-        assert "topic" in out and "source" in out and "3 notes" in out
+        assert "3 note(s)" in out and "- ai agents: 3 note(s)" in out
 
-        assert main(["--brain", brain, "index"]) == 0
+        assert main(["--brain", brain, "rebuild"]) == 0
         assert (tmp_path / "brain" / "index.md").is_file()
 
     def test_cli_error_paths(

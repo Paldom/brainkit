@@ -1,22 +1,19 @@
 """The daily round: take in what is new, research what is owed, update the targets.
 
-    pull -> normalize -> compile -> research -> update        ([refresh] steps)
+    pull -> normalize -> research -> update        ([refresh] steps)
 
 ``[refresh] mode`` is the one switch between the two ways a workspace runs
 unattended:
 
-- ``"plan"`` (the default): everything that needs judgement waits. New records
-  become a compile *proposal*, and each target with something to absorb gets a
-  *plan* (``plan.md``: what should change, and why). The owner carries a plan
-  out with ``proposals apply``, turns it down, or does the work in their own
-  session.
-- ``"apply"``: proposals that pass the checks are filed, and each target is
-  updated: a commit and one rolling pull request for a repository, the files
-  themselves otherwise.
+- ``"plan"`` (the default): everything that needs judgement waits. Each target
+  with something to absorb gets a *plan* (``plan.md``: what should change, and
+  why). The owner carries a plan out with ``proposals apply``, turns it down,
+  or does the work in their own session.
+- ``"apply"``: each target is updated: a commit and one rolling pull request
+  for a repository, the files themselves otherwise.
 
-A target can choose for itself (``update = "plan"``), and so can
-``[compile] review``. Every round ends with a brief: what came in, what is
-waiting for the owner, how each target stands.
+A target can choose for itself (``update = "plan"``). Every round ends with a
+brief: what came in, what is waiting for the owner, how each target stands.
 
 Research is part of the round. ``[research] topics`` are standing questions,
 re-run every ``[research] every``; an update agent that finds the brain short
@@ -39,15 +36,17 @@ from brainkit import agentjob, bronze, curate, links, targets, trust
 from brainkit import drop as dropbox
 from brainkit.agentjob import JobError, JobRun, Spawn
 from brainkit.brain import (
-    SENSITIVITIES,
+    LABELS,
     WriterBusyError,
     _iter_notes,
     job_window,
     lint,
+    sensitivity_rank,
 )
 from brainkit.targets import Pending, Run, Target, TargetError
 from brainkit.workspace import (
     REFRESH_MODES,
+    RETIRED_JOB_KINDS,
     RULES_FILENAME,
     Workspace,
     duration_seconds,
@@ -344,7 +343,7 @@ def _update_one(
 ) -> JobRun:
     # A target that does not say who it is for, or how it is updated, gets no
     # agent: an unset audience would otherwise mean no ceiling at all.
-    if target.audience not in SENSITIVITIES or mode not in REFRESH_MODES:
+    if target.audience not in LABELS or mode not in REFRESH_MODES:
         return JobRun(
             id="",
             kind=UPDATE,
@@ -352,7 +351,7 @@ def _update_one(
             status="failed",
             message=(
                 f"{target.name}: [targets.{target.name}] needs audience = one of "
-                f"{', '.join(SENSITIVITIES)} and update = plan or apply"
+                f"{', '.join(LABELS)} and update = plan or apply"
             ),
         )
     todo = _pending_of(approved) if approved else targets.pending(ws, target)
@@ -590,11 +589,30 @@ def update(
 def _plan_job(ws: Workspace, job_id: str, status: str) -> tuple[JobRun, str]:
     """An update job in ``status``, and the name of the target it was about."""
     job = agentjob.load(ws, job_id)
+    if job.kind in RETIRED_JOB_KINDS:
+        # What an older brainkit proposed, left on disk: shown, never acted on.
+        raise JobError(
+            f"{job.id} is a {job.kind} job: compile and dream jobs were removed "
+            "in this version of brainkit; nothing was changed"
+        )
     if job.status != status:
         raise JobError(f"{job.id} is {job.status}, not {status}")
     plan = agentjob._read_json(job.directory / agentjob.PLAN_FILE)
     described = plan.get("target")
     return job, str(described.get("name")) if isinstance(described, dict) else ""
+
+
+def _no_longer_readable(ws: Workspace, target: Target, job: JobRun) -> list[str]:
+    """Ids of the notes a waiting plan was written about that its audience may
+    not read now: relabelled above it, forgotten, or gone."""
+    ceiling = sensitivity_rank(target.audience)
+    readable = {
+        path.stem
+        for path, note in _iter_notes(ws.bundle)
+        if sensitivity_rank(note.meta.get("sensitivity")) <= ceiling
+    }
+    planned = _pending_of(job)
+    return sorted({*(row["id"] for row in planned.notes), *planned.seen} - readable)
 
 
 def apply(
@@ -607,7 +625,38 @@ def apply(
     """Carry out a plan the owner approved: an agent follows it, and the result
     is checked and delivered like any other update."""
     job, name = _plan_job(ws, job_id, "proposed")
-    done = _update_one(ws, targets.get(ws, name), "apply", False, job, spawn, run)
+    target = targets.get(ws, name)
+    stale = _no_longer_readable(ws, target, job)
+    if stale:
+        # The plan, and what it was written from, would be handed to the
+        # agent: it names notes this audience may not read any more.
+        job.status = "superseded"
+        job.message = "notes it was written from are no longer for this audience"
+        agentjob._save(job)
+        raise JobError(
+            f"{job.id} was planned from {len(stale)} note(s) the "
+            f"{target.audience!r} audience may no longer read: they were made "
+            "private or forgotten since. Plan it again: brainkit update "
+            f"{name} --mode plan --force"
+        )
+    # What the planner read to write it is not written down: the plan's own
+    # words are checked against what this audience may not read now (a source
+    # it searched that was made private since).
+    try:
+        words = (job.directory / PLAN_DOC).read_text(encoding="utf-8")
+    except OSError:
+        words = ""
+    quoted = targets.leaks(ws, target, words) if words else []
+    if quoted:
+        job.status = "superseded"
+        job.message = "it quotes notes that are no longer for this audience"
+        agentjob._save(job)
+        raise JobError(
+            f"{job.id} quotes {len(quoted)} note(s) the {target.audience!r} "
+            f"audience may no longer read. Plan it again: brainkit update {name} "
+            "--mode plan --force"
+        )
+    done = _update_one(ws, target, "apply", False, job, spawn, run)
     if done.status in ("applied", "current"):
         job.status, job.message = "approved", f"carried out by {done.id}"
         agentjob._save(job)
@@ -904,7 +953,6 @@ _STEPS: dict[str, Step] = {
     "pull": _step_agent("pull"),
     "links": _step_links,
     "normalize": _step_normalize,
-    "compile": _step_agent("compile"),
     "research": _step_research,
     "update": _step_update,
 }
@@ -922,7 +970,9 @@ def brief(ws: Workspace, round_lines: Sequence[str] = ()) -> str:
     waiting = [
         f"- `{job.id}` {job.kind}: {job.message} (`brainkit proposals show {job.id}`)"
         for job in agentjob.runs(ws)
-        if job.status == "proposed"
+        # (What a retired job proposed can no longer be applied: it waits for
+        # nobody.)
+        if job.status == "proposed" and job.kind not in RETIRED_JOB_KINDS
     ]
     waiting += [
         f'- research asked by {row.get("by", "?")}: "{row["topic"]}" '
@@ -994,6 +1044,8 @@ def refresh(
     lines: list[str] = []
     failed = False
     for name in ws.strings("refresh", "steps"):
+        if name in RETIRED_JOB_KINDS:
+            continue  # a step an older profile names: this version has none
         step = _STEPS.get(name)
         try:
             text, ok = step(ws, spawn, run) if step else ("unknown step", False)

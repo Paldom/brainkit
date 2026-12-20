@@ -4,9 +4,12 @@ The reasoning behind the design, and the evidence for it. For doing things, see
 the [command reference](commands.md) and the [workspace guide](workspace.md).
 
 - [Where it sits](#where-it-sits)
+- [Three layers](#three-layers)
 - [The bundle is a pyramid](#the-bundle-is-a-pyramid)
 - [The write gate and trust labels](#the-write-gate-and-trust-labels)
+- [Public and private](#public-and-private)
 - [The retrieval ladder](#the-retrieval-ladder)
+- [One writer, many mirrors](#one-writer-many-mirrors)
 - [The ideas behind it](#the-ideas-behind-it)
 - [Do agents actually use it?](#do-agents-actually-use-it)
 - [Limits](#limits)
@@ -17,7 +20,7 @@ the [command reference](commands.md) and the [workspace guide](workspace.md).
 flowchart LR
     T(["💡 any topic"]) --> RK["🔍 <b>researchkit</b><br/>12 AI search providers in parallel:<br/>one cited report + archived sources"]
     RK -- "one-shot:<br/>teach every agent" --> SK["⚡ <b>skillskit</b><br/>research pack in, validated skill out —<br/>installable in 70+ agents via skills.sh"]
-    RK -- "compounding:<br/>grow a memory" --> BK["🧠 <b>brainkit</b><br/>portable hybrid brain (OKF wiki + retrieval ladder),<br/>cited answers for agents and harnesses"]
+    RK -- "compounding:<br/>grow a memory" --> BK["🧠 <b>brainkit</b><br/>portable brain (OKF markdown + retrieval ladder),<br/>cited answers for agents and harnesses"]
     classDef here stroke:#f97316,stroke-width:3px;
     class BK here
 ```
@@ -30,9 +33,33 @@ forever. Or package a one-shot skill instead with
 A _brain_ is a folder of frontmattered markdown: source notes, topic notes, and
 a generated index that agents and teammates both read. It is for anyone who
 wants agent long-term memory or a team knowledge base without a database, a
-SaaS, or a vector store they can't inspect. Knowledge you can't diff, review,
-grep, or delete isn't knowledge you can trust, so everything is plain text in
-Git, writes are gated, and hits cite their sources.
+SaaS, or a store they can't inspect. Knowledge you can't diff, review, grep, or
+delete isn't knowledge you can trust, so everything is plain text in Git, writes
+are gated, and hits cite their sources.
+
+## Three layers
+
+| Layer  | What it is                                                                                                                          | Who writes it                                               |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| Bronze | `raw/`: every original as it arrived, never edited                                                                                  | `capture`, the drop folder, watched folders, sessions, pull |
+| Silver | One note per original (records, sources) and the summaries a research run brought. The working layer: map, search and sweep read it | brainkit, by rule, from the originals                       |
+| Gold   | Optional. A captured original the owner declared to be true (`capture <file> --gold`, `gold <id>`). Most brains have none           | Only the owner's command                                    |
+
+No model writes pages inside brainkit. The `compile` and `dream` agent jobs of
+earlier versions, which drafted wiki pages, are gone. A record or source note is
+made from its original by rule, so it can be rebuilt from `raw/`. A page that
+someone writes still enters through the write gate (`ingest-notes`).
+
+Gold is the owner's word and nothing else. An import cannot set it: the fields
+`gold` and `use` are never taken from a document that claims them for itself.
+What is gold is shown at the start of every session, comes first among the hits
+that match a question, and is also read from the brain above. `gold <id> --undo`
+takes it back, and `--replaces <id>` keeps the older item without its gold.
+
+Owner statements are a related aid. `brainkit statements` picks, by rule and
+with no model, the short turns in saved sessions that read like a decision or a
+correction. They are candidates: `--keep <id>` files one, and
+`[sessions] statements = true` files all of them as private records.
 
 ## The bundle is a pyramid
 
@@ -50,41 +77,42 @@ flowchart LR
     end
     subgraph LADDER["access layer — every rung a rebuildable projection"]
         direction BT
-        R0["rung 0 · grep, cat, your editor<br/>shipped"]
-        R1["rung 1 · BM25 + level prior<br/>shipped — search / context"]
-        R2["rung 2 · static embeddings + RRF<br/>shipped, opt-in"]
-        R3["rung 3 · link graph<br/>shipped — wiki + markdown links"]
+        R0["rung 0 · grep, cat, your editor"]
+        R1["rung 1 · BM25 + level prior<br/>search / context"]
+        R2["rung 2 · the map and the sweep<br/>every note on a branch"]
+        R3["rung 3 · link graph<br/>wiki + markdown links"]
         R0 --> R1 --> R2 --> R3
     end
     BRAIN --> LADDER
-    LADDER -->|cited hits| AGENT["rung 4 · your agent's loop<br/>shipped — bundled agent skill"]
+    LADDER -->|cited hits| AGENT["rung 4 · your agent's loop<br/>bundled agent skill"]
     classDef shipped fill:#e6f4ea,stroke:#137333,color:#0d652d
     class R0,R1,R2,R3,AGENT shipped
 ```
 
-Every rung is shipped; rung 2 is opt-in (see below). The bundle is a
-**pyramid**: a domain note summarizes its topics, a topic note cites its
-sources, and every level carries its own `index.md` so an agent can descend from
-a map to an archived source instead of searching blind.
+The bundle is a **pyramid**: a domain note summarizes its topics and a topic
+note cites its sources. The root `index.md` is the top of it, and `brainkit map`
+walks every level below, so an agent can descend from a map to an archived
+source instead of searching blind. The per-level listing files
+(`notes/<level>/index.md`) of earlier versions are gone.
 
 | Level     | What it is                                        | Where             |
 | --------- | ------------------------------------------------- | ----------------- |
 | `domain`  | one boosted research run: the map over its topics | `notes/domains/`  |
-| `subject` | a concept several runs inform (agent-written)     | `notes/subjects/` |
+| `subject` | a concept several runs inform (written, imported) | `notes/subjects/` |
 | `topic`   | one research run's own synthesis                  | `notes/topics/`   |
 | `report`  | one `##` section of a run's analysis              | `notes/reports/`  |
 | `source`  | one archived URL: primary evidence                | `notes/sources/`  |
 | `record`  | one captured item (meeting, thread, ticket, doc)  | `notes/records/`  |
 | `note`    | anything else imported with provenance            | `notes/imported/` |
 
-A run that mapped a field adds two levels between the topic and its sources.
-researchkit's landscape ledger names every tool, standard and artifact the
-archived pages mention; the topic note lists the field's categories under
-`## Landscape`, each `notes/categories/*.md` page tabulates its members, and
-every name at least two sources carry gets a `notes/entities/*.md` page linking
-those sources. A name with one mention stays a row linked to its one source. On
-a 545-source run that is 19 category pages and 759 entity pages, where the topic
-note alone used to list the 545 sources flat.
+A run that mapped a field says so in its own note. researchkit's landscape
+ledger names every tool, standard and artifact the archived pages mention; the
+topic note lists them under `## Landscape`, by category, the most-cited first,
+each with the number of sources that carry it. A name is found by search in
+those sources. Earlier versions wrote a page per category and per name; in a
+real brain those were four notes in ten and outranked the sources, so they are
+gone. `brainkit rebuild` removes the ones an older brain still holds, for every
+run whose pack is kept in `raw/research/`.
 
 In a workspace the same bundle sits between two more layers: the originals it is
 built from (`raw/`) and the outputs it keeps current (targets). See the
@@ -96,8 +124,7 @@ built from (`raw/`) and the outputs it keeps current (targets). See the
   it, fork it, hand it to another agent or another machine. No export step, no
   migration, no hosted anything.
 - **More than a wiki.** The markdown bundle is the _representation layer_ (what
-  knowledge is); a retrieval ladder is the _access layer_ (how it's found). You
-  get wiki-grade provenance and search that scales.
+  knowledge is); a retrieval ladder is the _access layer_ (how it's found).
 - **Gated writes.** The CLI creates notes only through ingestion, and every
   imported note must carry provenance: a `url`, a `project`/`source`,
   `derived_from`, or an author (title-only imports still pass with a warning for
@@ -105,15 +132,16 @@ built from (`raw/`) and the outputs it keeps current (targets). See the
   keep its history block append-only, and take `--expect-digest` for
   compare-and-swap. This is a gate on the CLI, not on the filesystem: pair with
   Git review for a hard one.
-- **Trust labels, not trust claims.** Hits carry computed labels (`derived` or
-  `unsourced` for agent-written notes nobody verified, `superseded`, hygiene
-  flags for hidden characters, hidden markup, injection-shaped text and
-  credentials), and `lint` checks that the quotes, dates and numbers in an
-  agent-written note really occur in the sources it derives from.
+- **Trust labels, not trust claims.** Hits carry computed labels (`gold` for
+  what the owner declared, `derived` or `unsourced` for agent-written notes
+  nobody verified, `superseded`, hygiene flags for hidden characters, hidden
+  markup, injection-shaped text and credentials), and `lint` checks that the
+  quotes, dates and numbers in an agent-written note really occur in the sources
+  it derives from.
 - **Cited retrieval.** Source hits print their URL right in the result, and the
   bundled agent skill (Claude Code via `.claude/skills/`, Codex and other
   Agent-Skills-standard agents via `.agents/skills/`) instructs agents to answer
-  with provenance, not vibes.
+  with provenance.
 - **Idempotent ingestion.** Re-ingest freely: a source cited by five research
   runs stays one note that accumulates all five topics.
 - **Zero runtime dependencies.** Pure standard-library Python 3.11+: `uv sync`
@@ -123,44 +151,120 @@ built from (`raw/`) and the outputs it keeps current (targets). See the
   dev/held-out splits gates every ranking change; each decision and its numbers
   are recorded in [`eval/decisions/`](eval/decisions/).
 
+## Public and private
+
+Two words: `public` and `private`. New material is public unless a signal says
+otherwise, and the first signal that applies decides:
+
+| Order | Signal                                                                                                              | Result                                        |
+| ----- | ------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
+| 1     | The owner said so (`capture --private`, `--public`, `--use`)                                                        | What the owner said                           |
+| 2     | It came through a private channel: agent sessions, chat exports, mail, a source an agent pulls with a connector     | Private, unless that source is marked public  |
+| 3     | It is in `drop/private/`, under a path marked private, or in a watched folder marked private or not yet asked about | Private                                       |
+| 4     | It names a term on the owner's private list (`privacy term`)                                                        | Private                                       |
+| 5     | The whole brain is private (`[intake] sensitivity`, `privacy default private`)                                      | Private                                       |
+| 6     | The text marks itself ("confidential", "under NDA", "internal only")                                                | A guess: kept private, and the owner is asked |
+| 7     | None of these                                                                                                       | Public                                        |
+
+- **A use note guides, it opens no gate.** A private note may say what can be
+  used from it, in the owner's words
+  (`--use "the numbers; never name the client"`). A hit shows
+  `private · use: …`, or `private · no note: do not quote or reuse; ask first`.
+  With or without a note, a private item stays out of every public read and
+  every public push.
+- **What has a label keeps it.** The older words `client`, `internal` and
+  `restricted` are still accepted and read as private, each as far up the old
+  scale as it was, so an old profile's audiences and sub-brain caps mean what
+  they meant. No stored label is rewritten, and seeing the same bytes again does
+  not lower a label.
+- **What code cannot decide becomes a question.** While a question is open the
+  safe choice is in force. In a session it is printed at once (`ask:`); from the
+  drop folder, a watched folder or a scheduled pull it waits in
+  `state/<machine>/questions.json`, and the next session says how many wait
+  (`brainkit questions`, `brainkit answer <id> <word>`). A question is asked
+  once.
+- **An older brain does not flip.** A profile that already says
+  `[intake] sensitivity = "restricted"` keeps the whole brain private, and the
+  owner gets one question about it.
+
 ## The retrieval ladder
 
 A wiki alone answers _"what do we know?"_: navigation by index works well up to
 roughly a hundred sources, then hits a wall. Query-time RAG alone answers
-_"where is it?"_, but nothing is curated and nothing is citable. brainkit
-refuses to pick a side, because the two approaches answer different questions
-and fail differently: a compiled wiki pays its cost once at ingest and gives
-humans and agents the same auditable, citable pages (it wins on synthesis and
-provenance); query-time retrieval indexes instead of synthesizing (it wins on
-exact lookup over corpora nobody curated). The one
+_"where is it?"_, but nothing is curated and nothing is citable. The two
+approaches answer different questions and fail differently. The one
 [preregistered head-to-head comparison](https://arxiv.org/abs/2605.18490)
 returned a split verdict, not a winner.
 
 So the design is a ladder over one source of truth. Everything above the files
-themselves is a **rebuildable projection** of the markdown: delete every index
-and you lose nothing; the bundle is never derived from the index, only the other
-way around. That's why "no vector store _you can't inspect_" is the promise:
-embeddings live in rebuildable, diffable outputs beside the notes, not in an
-opaque external store your knowledge has to be exported into.
+themselves is a **rebuildable projection** of the markdown: delete every cache
+under `.brainkit/` and you lose nothing. The bundle is never derived from an
+index.
 
-| Rung | Access                                                                                              | Status                        |
-| ---- | --------------------------------------------------------------------------------------------------- | ----------------------------- |
-| 0    | Plain files: `grep`, `cat`, your editor work as-is                                                  | shipped                       |
-| 1    | BM25 + per-level length normalization + level prior (`search`, `context`)                           | shipped                       |
-| 2    | Static embeddings + hybrid [reciprocal-rank fusion](https://dl.acm.org/doi/10.1145/1571941.1572114) | shipped, opt-in (`--vectors`) |
-| 3    | Graph relations between notes: `[[wiki-links]]` and markdown links, backlinks, reachability         | shipped (untyped edges)       |
-| 4    | Your agent's loop over the brain                                                                    | shipped via the bundled skill |
+| Rung | Access                                                                                      | Commands                              |
+| ---- | ------------------------------------------------------------------------------------------- | ------------------------------------- |
+| 0    | Plain files: `grep`, `cat`, your editor work as-is                                          |                                       |
+| 1    | BM25 + per-level length normalization + level prior; several phrasings fused by rank        | `search`, `context`                   |
+| 2    | The map and the sweep: every note is on a branch, and a scope can be read whole             | `map`, `sweep`                        |
+| 3    | Graph relations between notes: `[[wiki-links]]` and markdown links, backlinks, reachability | `lint`, the descent path in `context` |
+| 4    | Your agent's loop over the brain                                                            | the bundled skill, `brainkit mcp`     |
 
-Rung 2 is opt-in because it was measured, not assumed. On brainkit's own eval
-set, a pinned 256-dimension static embedding model fused at weight 0.3 lifts
-paraphrase recall by about 8 points on dev and 5 on held-out, but costs about 8
-points of lexical MRR, below the bar for a default
-([decision 008](eval/decisions/008-rung2-embeddings.md)). Keyword search with a
-level prior is roughly as good as hybrid on this corpus, and that is the honest
-reason the ladder starts lexical. (An earlier version of the README cited a
-graph-beats-vectors P@5 figure from gbrain's BrainBench; its authors have since
-withdrawn that number.) The vectors are a projection under `.brainkit/`, rebuilt
-from the markdown, never the other way round.
+**There is no vector search.** Earlier versions had an opt-in embeddings rung
+(`--vectors`). It was measured: it lifted paraphrase recall by about 8 points on
+dev and 5 on held-out and cost about 8 points of lexical MRR
+([decision 008](eval/decisions/008-rung2-embeddings.md)). It has been removed.
+What covers paraphrase now is on rungs 1 and 2:
+
+- **`context "<question>" "<another phrasing>" …`** searches every phrasing and
+  merges the hits by
+  [reciprocal-rank fusion](https://dl.acm.org/doi/10.1145/1571941.1572114), 10
+  by default. It says how many notes matched in all and under which map branches
+  the ones not shown are, so a result never passes for all there is. When
+  nothing matches it exits 0 and names the nearest map branches. Over MCP the
+  same is `context` with `also`.
+- **`map [<branch>]`** prints everything the brain holds a step at a time: the
+  owner's own material, then domains and topics, each line a title, a count and
+  a date, never an excerpt. Nothing is stored for it: it is worked out from the
+  notes through the same reading path as search, so a ceiling and the forgotten
+  list hold. Over MCP it is the `map` tool.
+- **`sweep start/read/done/status`** is for "full context", which means every
+  note in scope. The scope is cut into numbered batches, each written to a file
+  under `.brainkit/sweeps/`. Each batch carries four check words spread through
+  it; `sweep done` takes all four, so a reader that skipped a part cannot
+  confirm the batch. `sweep status` counts the batches confirmed and names the
+  notes that changed or went away meanwhile.
+
+**Brains in levels.** A main brain names sub-brains (`subs add NAME`,
+`setup NAME --under MAIN`), and a question to it is put to each of them too;
+`--sub NAME` reads one. It also works upward with nothing to configure: a
+project brain reads the brain above it, the workspace that names it as a
+sub-brain. A hit from another brain names it. Writing never crosses, and it is
+one level each way.
+
+## One writer, many mirrors
+
+One machine writes a workspace and any number mirror it. A mirror reads
+everything; what is captured there is queued and sent to the writer. There is no
+merge, so there are no merge conflicts.
+
+| Piece                                                | What it does                                                                                                                                       |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `[sync] writer` in `brainkit.toml`                   | Names the writer. Only the shared profile does; a machine's own file cannot                                                                        |
+| `[sync] term`                                        | A counter that rises by one at every change of writer. A machine believes the profile with the higher term: never a clock, never a host name       |
+| `state/<machine>/machine.json`                       | Each machine's card: name, id, role, address, last seen. The cards travel with every sync and form the roster. A card is never authority           |
+| `[machine] name` in `~/.config/brainkit/config.toml` | Pinned at `setup`, because a host name can change, and a writer whose name changed would take itself for a mirror                                  |
+| `brainkit machines`                                  | Lists the roster; `--check` also asks whether the writer answers                                                                                   |
+| `brainkit role writer`                               | Run on the machine that should write. The old writer files what waits, steps down and raises the term; the new one writes once it holds everything |
+| `brainkit role writer --force --yes`                 | For a writer that cannot be asked. Without `--yes` it asks first                                                                                   |
+
+A mirror learns of a move by itself: at its next sync it reads the profile of
+the machine it knows, sees a higher term with another writer, looks that writer
+up on the roster and follows. After a forced takeover the old writer, when it
+returns, keeps a complete copy of what it held under `.brainkit/replaced/`,
+becomes a mirror and sends the new writer every original that one lacks. Nothing
+is deleted. If two machines say they write at the same term, both stop writing
+what only the writer may and say so at every session start until the owner names
+one of them.
 
 ## The ideas behind it
 
@@ -183,8 +287,8 @@ brainkit deliberately combines three lineages:
 - **[Hybrid RAG retrieval](https://www.infoq.com/articles/vector-search-hybrid-retrieval-rag/)**
   with
   [reciprocal-rank fusion (Cormack, Clarke & Büttcher, SIGIR 2009)](https://dl.acm.org/doi/10.1145/1571941.1572114)
-  is the access roadmap, minus the "G": brainkit retrieves and ranks, _your
-  agent_ generates.
+  is where the ranking comes from, minus the vectors and minus the "G": brainkit
+  fuses lexical rankings of several phrasings, and _your agent_ generates.
 
 ## Do agents actually use it?
 
@@ -211,35 +315,41 @@ superseded.
 On the 4 questions the brain does not cover, neither agent cited the brain.
 Claude said the brain had nothing (4/4 with the CLI, 3/4 with MCP); Codex
 answered from the web without saying so. Every search returned the needed note
-(zero retrieval failures), which is why rung 2 stays opt-in. One run per
-question: read the numbers as evidence, not proof.
+(zero retrieval failures). One run per question: read the numbers as evidence,
+not proof. The measurement predates the removal of the embeddings rung, which
+these runs did not use.
 
 ## Limits
 
-- Default retrieval is rungs 0–1 plus the link graph: BM25 with per-level length
-  normalization and a level prior capped at 2x. Ranking changes are measured on
-  a small eval set (dev + held-out) over one corpus: treat its numbers as
-  evidence, not proof. Paraphrase recall is the weak spot (about 0.6 held-out);
-  `--vectors` and `--also` variants help there, at a cost to exact lookup.
+- Retrieval is lexical: BM25 with per-level length normalization and a level
+  prior capped at 2x. Ranking changes are measured on a small eval set (dev +
+  held-out) over one corpus: treat its numbers as evidence, not proof.
+  Paraphrase recall is the weak spot (about 0.6 held-out); more phrasings to
+  `context`, or `search --also`, help there.
 - `context` reports _retrieval_ gaps, not knowledge gaps: lexical search cannot
   tell a subject the brain never researched from one it filed under other words.
+- A sweep's check words show that no part of a batch was left unopened. They do
+  not show that every line was understood.
+- Privacy signals are rules. A private text that carries none of them is filed
+  as public, and the self-marking signal is a guess, which is why it asks.
+- Owner statements are picked by rule. On the author's own sessions well under
+  nine in ten picked turns were real decisions, so they stay candidates until
+  the owner keeps them.
 - `ingest-notes` accepts markdown from any producer, but only files carrying
   provenance frontmatter. Anonymous free text is still rejected; that _is_ the
   write gate.
-- The MCP server is read-only and stdio-only; writes go through the CLI.
-- `sensitivity` is recorded on every record and inherited by the pages compiled
-  from it, and Git never receives records. It limits what is read only where you
-  ask: a target's update agent, or a command run with `--max-sensitivity`.
-  Without a ceiling, `search`, `context` and MCP return whatever the bundle
-  holds.
-- Agent jobs are checked mechanically: a rewrite that reverses a claim while
-  keeping every number, date and quotation passes. Review is manual by default
-  for that reason, and an eval set (`eval/cases.jsonl`) is what tells you
-  whether compiling helps. The same holds for target updates: the leak check
-  catches quotations, not paraphrase, and nothing verifies that a change says
-  only what the notes say.
-- Session capture and resume are Claude Code only, and a transcript is the
-  conversation, not the working tree.
+- The MCP server is stdio-only and read-only except `capture` in a workspace;
+  other writes go through the CLI.
+- A privacy label is recorded on every record, and Git never receives records.
+  It limits what is read only where you ask: a target's update agent, or a
+  command run with `--max-sensitivity`. Without a ceiling, `search`, `context`
+  and MCP return whatever the bundle holds, and mark a private hit as private.
+- Target updates are checked mechanically: the leak check catches quotations,
+  not paraphrase, and nothing verifies that a change says only what the notes
+  say. Review is manual by default for that reason.
+- Sessions of Claude Code (by hook) and of the Codex CLI (found by the scheduled
+  pass, from `~/.codex/sessions`) are captured. Other agents' conversations are
+  not. A transcript is the conversation, not the working tree.
 - Trust labels are mechanical: grounding checks that a quoted literal occurs in
   a source, not that the claim is true.
 - Frontmatter values are JSON-encoded: valid YAML 1.2, and immune to the

@@ -20,6 +20,17 @@ is where such an edit would be lost. So a mirror checks before it copies:
 * writer-owned files changed here since the last pull are copied to
   ``.brainkit/conflicts/<time>/`` before the pull replaces them.
 
+**When the writer changes.** The profile carries ``[sync] term``, a number that
+goes up by one with every change of writer, and only a higher term is believed
+(never a clock). A mirror that finds a later term naming another writer at its
+peer looks that machine up on the roster (the machine cards under ``state/``,
+which travel with every sync), and follows it once that machine's own profile
+says the same: until then it copies nothing, so it can never mirror a machine
+that has not taken over yet. A peer whose term is LOWER than one this machine
+has already seen is behind, and is not pulled from. The same term naming two
+writers is a refusal that only the owner can settle. (How the writer changes
+hands is in :mod:`brainkit.machines`.)
+
 Transport is ``rsync`` (GNU rsync 3.x or macOS openrsync), with ``ssh`` for
 remote commands; ``git`` runs on the writer only. The filter rules use nothing
 beyond anchored paths and a single ``*`` so both rsync flavours read them the
@@ -28,27 +39,33 @@ same way.
 
 from __future__ import annotations
 
+import contextlib
+import getpass
 import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
-from collections.abc import Callable, Iterator, Sequence
+import tempfile
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from fnmatch import fnmatch
 from pathlib import Path
 
-from brainkit import workspace
-from brainkit.brain import in_job_window
+from brainkit import __version__, workspace
+from brainkit.brain import in_job_window, outside_job, refresh_projections
 from brainkit.workspace import (
     EVAL_DIRNAME,
     INBOX_DIRNAME,
     LOCAL_DIRNAME,
+    LOCAL_FILENAME,
     MACHINE_OWNED,
     PROFILE_FILENAME,
     SESSIONS_DIRNAME,
@@ -62,6 +79,21 @@ from brainkit.workspace import (
 Run = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
 IDENTITY_FILENAME = "identity.json"
+# A machine's card: who it is here and where others reach its copy.
+CARD_FILENAME = "machine.json"
+SEEN_FILENAME = "seen.json"
+# Never synced, only asked for: whose copy a folder is.
+WHOAMI_FILENAME = "whoami.json"
+# This machine handed the writer role on, and has not yet seen that the
+# machine it named took it as planned.
+HANDOVER_FILENAME = "handover.json"
+# What a machine that was replaced still owes the new writer (see
+# brainkit.machines).
+OWED = ("replaced", "owed.json")
+# How often a machine that cannot reach its peer looks at the rest of the
+# roster for the writer (one small fetch per machine, seconds for one that is
+# off).
+LOOK_SECONDS = 900
 # Half-written files (see the atomic-write rule): never copied, never deleted.
 TEMP_PATTERN = ".*.tmp-*"
 
@@ -96,6 +128,8 @@ class SyncReport:
     conflicts: list[str] = field(default_factory=list)
     pruned: list[str] = field(default_factory=list)  # inbox batches removed
     committed: str = ""  # short commit id, or a "skipped: ..." explanation
+    # The writer was found somewhere else, and this machine now syncs there.
+    followed: str = ""
 
 
 def _run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -163,6 +197,298 @@ def _manifest_path(ws: Workspace) -> Path:
     return ws.local / "sync" / "manifest.json"
 
 
+def _seen_path(ws: Workspace) -> Path:
+    return ws.local / "sync" / SEEN_FILENAME
+
+
+def seen(ws: Workspace) -> dict[str, object]:
+    """What this machine remembers of its syncs of ``ws``: the highest term it
+    has come across (``term``), when it last completed a sync (``synced_at``)
+    and when it last looked for the writer elsewhere (``looked_at``)."""
+    try:
+        data = json.loads(_seen_path(ws).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def high_term(ws: Workspace) -> int:
+    """The highest term this machine has come across for ``ws``. It never goes
+    back: a copy at a lower term is behind, whatever else it says."""
+    held = seen(ws).get("term")
+    known = held if isinstance(held, int) and not isinstance(held, bool) else 0
+    return max(known, ws.term)
+
+
+def note_seen(ws: Workspace, **changes: object) -> None:
+    """Add to what this machine remembers of ``ws``. Under a lock (the
+    scheduler's two lanes may both be at it). A term only ever goes up, and an
+    address learnt for a machine is added to the ones already known."""
+    import fcntl
+
+    path = _seen_path(ws)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        held = seen(ws)
+        record = {**held, **changes}
+        term = changes.get("term")
+        if isinstance(term, int) and not isinstance(term, bool):
+            record["term"] = max(term, high_term(ws))
+        known, learnt = held.get("addresses"), changes.get("addresses")
+        if isinstance(learnt, dict):
+            record["addresses"] = {
+                **(known if isinstance(known, dict) else {}),
+                **learnt,
+            }
+        _write_atomic(path, json.dumps(record, indent=1, sort_keys=True) + "\n")
+
+
+def pending_handover(ws: Workspace) -> dict[str, object]:
+    """What this machine wrote down when it handed the writer role on
+    (``to``, ``nonce``); empty when no handover is waiting to be confirmed."""
+    try:
+        data = json.loads((ws.local / HANDOVER_FILENAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) and data.get("to") else {}
+
+
+def set_handover(ws: Workspace, record: Mapping[str, object] | None) -> None:
+    path = ws.local / HANDOVER_FILENAME
+    if record is None:
+        path.unlink(missing_ok=True)
+    else:
+        _write_atomic(path, json.dumps(dict(record), indent=1) + "\n")
+
+
+def _stamp() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+# --- machine cards: who is where ---------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Card:
+    """What one machine says about itself in one workspace. A hint about where
+    it is; never authority about who writes."""
+
+    name: str
+    id: str = ""
+    role: str = ""  # "writer" or "mirror", as that machine saw itself
+    writer: str = ""  # who it took the writer to be
+    term: int = 0
+    address: str = ""  # where others reach its copy: host:path, or a path
+    version: str = ""
+    seen_at: str = ""  # when it wrote this card
+    synced_at: str = ""  # a mirror's last completed sync
+
+    def to_json(self) -> dict[str, object]:
+        return dict(vars(self))
+
+
+def own_address(ws: Workspace) -> str:
+    """Where other machines reach this machine's copy of the workspace.
+
+    ``[sync] address`` in this machine's ``.brainkit/local.toml`` when it says
+    so (a whole ``host:path``, or a path on a shared disk); else ``[machine]
+    host`` from the machine configuration (a VPN name, say) with the
+    workspace's folder; else this user at this host name."""
+    explicit = ws.text("sync", "address")
+    if explicit:
+        return explicit
+    table = workspace.machine_config().get("machine")
+    host = str(table.get("host") or "") if isinstance(table, dict) else ""
+    if not host:
+        try:
+            user = getpass.getuser()
+        except (OSError, KeyError):  # pragma: no cover - no user database entry
+            user = ""
+        host = f"{user}@{socket.gethostname()}" if user else socket.gethostname()
+    return f"{host}:{ws.root}"
+
+
+def read_card(path: Path) -> Card | None:
+    """The card in ``path``; None when there is none or it cannot be read."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("name"), str):
+        return None
+    term = data.get("term")
+    return Card(
+        name=data["name"],
+        id=str(data.get("id") or ""),
+        role=str(data.get("role") or ""),
+        writer=str(data.get("writer") or ""),
+        term=term if isinstance(term, int) and not isinstance(term, bool) else 0,
+        address=str(data.get("address") or ""),
+        version=str(data.get("version") or ""),
+        seen_at=str(data.get("seen_at") or ""),
+        synced_at=str(data.get("synced_at") or ""),
+    )
+
+
+def write_card(ws: Workspace) -> Card:
+    """Write this machine's card for ``ws``. A card that would say the same as
+    the one on file is rewritten only once an hour: it travels with every
+    sync, and a new time on every tick would be a change on every tick."""
+    fresh = Card(
+        name=ws.machine,
+        id=workspace.machine_id(),
+        role="writer" if ws.is_writer else "mirror",
+        writer=ws.writer,
+        term=ws.term,
+        address=own_address(ws),
+        version=__version__,
+        seen_at=_stamp(),
+        synced_at="" if ws.is_writer else str(seen(ws).get("synced_at") or ""),
+    )
+    path = ws.state / CARD_FILENAME
+    held = read_card(path)
+    if held is not None:
+        same = {**held.to_json(), "seen_at": ""} == {**fresh.to_json(), "seen_at": ""}
+        try:
+            age = datetime.now(UTC) - datetime.fromisoformat(held.seen_at)
+        except (ValueError, TypeError):
+            age = timedelta(days=1)
+        if same and age < timedelta(hours=1):
+            return held
+    _write_atomic(path, json.dumps(fresh.to_json(), indent=1, sort_keys=True) + "\n")
+    return fresh
+
+
+def write_whoami(ws: Workspace) -> None:
+    """Say, in a file that is never synced, whose copy this folder is. Another
+    machine asks for it before it treats this copy as the writer's own (a
+    mirror's copy names the same writer in its profile)."""
+    path = ws.local / WHOAMI_FILENAME
+    text = json.dumps({"name": ws.machine, "id": workspace.machine_id()}) + "\n"
+    try:
+        same = path.read_text(encoding="utf-8") == text
+    except OSError:
+        same = False
+    if not same:
+        _write_atomic(path, text)
+
+
+def _owner_of(copy: Path) -> str:
+    """Whose copy the folder fetched into ``copy`` is ("" when it does not
+    say: a copy made by an older brainkit)."""
+    try:
+        data = json.loads(
+            (copy / LOCAL_DIRNAME / WHOAMI_FILENAME).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return ""
+    name = data.get("name") if isinstance(data, dict) else None
+    return name if isinstance(name, str) else ""
+
+
+def roster(ws: Workspace, root: Path | None = None) -> list[Card]:
+    """Every machine's card this copy holds (or the copy under ``root``): the
+    writer first, then by name."""
+    found = [
+        card
+        for path in sorted(
+            ((root or ws.root) / STATE_DIRNAME).glob(f"*/{CARD_FILENAME}")
+        )
+        if (card := read_card(path)) is not None and card.name == path.parent.name
+    ]
+    return sorted(found, key=lambda card: (card.name != ws.writer, card.name))
+
+
+def card_address(root: Path, name: str) -> str:
+    """Where the machine ``name`` says its copy is, by the card under
+    ``root``; "" when there is no card, or it gives no address."""
+    card = read_card(root / STATE_DIRNAME / name / CARD_FILENAME)
+    return card.address if card is not None else ""
+
+
+def known_address(ws: Workspace, name: str) -> str:
+    """Where ``name``'s copy is, by its card here or by what this machine
+    learnt while following the writer; "" when neither says."""
+    learnt = seen(ws).get("addresses")
+    remembered = learnt.get(name) if isinstance(learnt, dict) else None
+    return card_address(ws.root, name) or (
+        remembered if isinstance(remembered, str) else ""
+    )
+
+
+# --- one machine's view of another ------------------------------------------------
+
+
+def adopt_tree(ws: Workspace) -> None:
+    """Record the writer-owned files here, as they are, as what the writer
+    has: the next pull then sets aside only what is edited after this. For a
+    machine that WAS the writer until now."""
+    _write_manifest(ws, _scan(ws, {}))
+
+
+def repoint(ws: Workspace, address: str) -> None:
+    """Make ``address`` this machine's peer for ``ws`` (in its local file)."""
+    workspace.set_values(ws.local / LOCAL_FILENAME, "sync", {"peer": address})
+
+
+def _same_workspace(ws: Workspace, profile: Mapping[str, object]) -> bool:
+    """Whether a profile fetched from elsewhere is this workspace's. A folder
+    can be replaced by another project's since its address was written down."""
+    table = profile.get("workspace")
+    name = table.get("name") if isinstance(table, dict) else None
+    return not name or name == ws.name
+
+
+def copy_at(
+    ws: Workspace, address: str, run: Run = _run
+) -> tuple[Workspace | None, str]:
+    """The profile of the copy at ``address`` (as a bare workspace: its
+    ``writer`` and ``term`` are what count), and whose copy it is. ``(None,
+    "")`` when it cannot be read, or is another workspace's."""
+    try:
+        host, path = peer_parts(address)
+    except SyncError:
+        return None, ""
+    parent = ws.local / "sync"
+    parent.mkdir(parents=True, exist_ok=True)
+    # A folder of its own: two lanes of the scheduler may look at once.
+    scratch = Path(tempfile.mkdtemp(prefix="look-", dir=parent))
+    try:
+        rules = [
+            f"--include=/{PROFILE_FILENAME}",
+            f"--include=/{LOCAL_DIRNAME}/",
+            f"--include=/{LOCAL_DIRNAME}/{WHOAMI_FILENAME}",
+            "--exclude=*",
+        ]
+        result = _rsync(run, host, rules, _address(host, path), f"{scratch}/")
+        if result.returncode != 0 or not (scratch / PROFILE_FILENAME).is_file():
+            return None, ""
+        try:
+            profile = workspace.read_toml(scratch / PROFILE_FILENAME)
+        except ConfigError:
+            return None, ""
+        owner = _owner_of(scratch)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if not _same_workspace(ws, profile):
+        return None, ""
+    return Workspace(root=ws.root, config=profile, machine=""), owner
+
+
+def profile_at(ws: Workspace, address: str, run: Run = _run) -> Workspace | None:
+    """The profile of the copy at ``address``; see :func:`copy_at`."""
+    return copy_at(ws, address, run)[0]
+
+
+def fresh(ws: Workspace) -> Workspace:
+    """``ws`` as its files say now, still as the machine it was loaded as."""
+    now = workspace.load(ws.root)
+    return Workspace(
+        root=now.root, config=now.config, machine=ws.machine, layers=now.layers
+    )
+
+
 def sync(ws: Workspace, *, run: Run = _run) -> SyncReport:
     """Bring this machine's copy of the workspace up to date.
 
@@ -171,57 +497,307 @@ def sync(ws: Workspace, *, run: Run = _run) -> SyncReport:
     writer-owned files aside, pulls what the writer owns, and drops the inbox
     batches the writer has admitted. An unreachable peer is a skip, not an
     error; anything that could lose data raises :class:`SyncError`.
+
+    What the machine IS here is asked of the files as they are once the sync
+    lock is held, not of ``ws``: a command that loaded the workspace as a
+    mirror must not pull over it after it became the writer.
     """
-    if ws.is_writer:
-        auto = ws.text("git", "auto_commit") == "job"
-        done = commit(ws, "brainkit: sync", run=run) if auto else ""
-        return SyncReport(role="writer", committed=done)
-    report = SyncReport(role="mirror")
-    if not ws.peer:
-        report.skipped = "no peer configured"
-        return report
-    if in_job_window(ws.bundle):
-        # A pull would be taken for the running agent's doing, and undone.
-        report.skipped = "an agent job is running here"
-        return report
-    if ws.bundle != ws.root / _BUNDLE:
-        raise SyncError(
-            f"sync carries the bundle as {_BUNDLE}/ only; this workspace keeps "
-            f"it in {ws.bundle.name}/"
-        )
-    host, path = peer_parts(ws.peer)
-    address = _address(host, path)
     with _exclusive(ws) as mine:
         if not mine:
             # The scheduler's tick and a hand-run `brainkit sync` must not
             # both judge "what did I edit" against one moving tree.
-            report.skipped = "another sync of this workspace is running"
+            return SyncReport(
+                role="writer" if ws.is_writer else "mirror",
+                skipped="another sync of this workspace is running",
+            )
+        ws = fresh(ws)
+        write_card(ws)  # before the push that carries it
+        write_whoami(ws)
+        if ws.is_writer:
+            auto = ws.text("git", "auto_commit") == "job"
+            done = commit(ws, "brainkit: sync", run=run) if auto else ""
+            return SyncReport(role="writer", committed=done)
+        report = SyncReport(role="mirror")
+        if in_job_window(ws.bundle):
+            # A pull would be taken for the running agent's doing, and undone.
+            report.skipped = "an agent job is running here"
             return report
-        return _exchange(ws, host, address, report, run)
+        if ws.bundle != ws.root / _BUNDLE:
+            raise SyncError(
+                f"sync carries the bundle as {_BUNDLE}/ only; this workspace keeps "
+                f"it in {ws.bundle.name}/"
+            )
+        if not ws.peer:
+            report.skipped = "no peer configured"
+            return _look_elsewhere(ws, report, run)
+        host, path = peer_parts(ws.peer)
+        return _exchange(ws, host, _address(host, path), report, run)
 
 
 def _exchange(
-    ws: Workspace, host: str, address: str, report: SyncReport, run: Run
+    ws: Workspace,
+    host: str,
+    address: str,
+    report: SyncReport,
+    run: Run,
+    *,
+    expect: str = "",
+    least: int = 0,
+    hops: int = 0,
 ) -> SyncReport:
+    """One exchange with the copy at ``address``, which is taken to be the
+    machine ``expect`` at term ``least`` or later (the writer this machine
+    knows, unless it just followed the writer somewhere else)."""
     report.skipped = _fetch_facts(ws, host, address, run)
     if report.skipped:
-        return report
-    _check_writer(ws)
+        return report if hops else _look_elsewhere(ws, report, run)
+    theirs = _peer_profile(ws)
+    owner = _owner_of(_scratch(ws))
+    known = max(high_term(ws), least)
+    if theirs.term < known:
+        # A copy that is behind is not pulled from; the writer may be found
+        # somewhere else.
+        report.skipped = (
+            f"the copy at {ws.peer} is behind: its profile is at term "
+            f"{theirs.term}, and this machine has already seen term {known}; "
+            "nothing was copied"
+        )
+        return report if hops else _look_elsewhere(ws, report, run)
+    expect = expect or ws.writer
+    moved = _leadership(ws, theirs, expect)
+    taking = theirs.writer == ws.machine
+    if taking and owner and owner != expect:
+        raise SyncError(
+            f"the copy at {ws.peer} names this machine the writer, and it is "
+            f"{owner}'s copy, not {expect}'s: the role is taken over from the "
+            "machine that had it; nothing was copied"
+        )
+    if moved and owner == moved:
+        moved = ""  # this copy IS the new writer's own: nothing to look up
+    elif not moved and not taking and owner and owner != theirs.writer:
+        # A mirror's copy. What is pushed there never reaches the writer, and
+        # what is pulled from there is as old as its last sync.
+        if not (
+            card_address(_scratch(ws), theirs.writer)
+            or known_address(ws, theirs.writer)
+        ):
+            raise SyncError(
+                f"the copy at {ws.peer} is {owner}'s, a mirror of "
+                f"{theirs.writer}: this machine must sync with {theirs.writer} "
+                f"itself. Set [sync] peer in {LOCAL_DIRNAME}/{LOCAL_FILENAME} to "
+                "its address (host:path); nothing was copied"
+            )
+        moved = theirs.writer
+    if moved:
+        return _follow(ws, moved, theirs.term, report, run, hops)
     _check_identity(ws)
     report.pushed = _push(ws, host, address, run)
     # Set edits aside as late as possible: an edit made after this is lost.
-    known = _read_manifest(ws)
-    report.conflicts = _set_aside(ws, known)
-    pulled = _pull(ws, host, address, run)
-    # Whatever the pull changed came from the writer, even when it failed half
-    # way, and every local edit is already set aside. Recording the tree now
-    # keeps the next sync from setting the same files aside again.
-    _write_manifest(ws, _scan(ws, known or {}))
+    known_files = _read_manifest(ws)
+    report.conflicts = _set_aside(ws, known_files)
+    # The peer is looked at once more, just before anything here is replaced or
+    # deleted: what was checked a moment ago must still be what is there (a
+    # volume can be unmounted, a copy restored from a backup, in between).
+    agreed = (_scratch(ws) / PROFILE_FILENAME).read_bytes()
+    gone = _fetch_facts(ws, host, address, run)
+    if gone or (_scratch(ws) / PROFILE_FILENAME).read_bytes() != agreed:
+        raise SyncError(
+            f"the copy at {ws.peer} changed while this machine was syncing with "
+            "it; nothing was pulled (the next sync starts over)"
+        )
+    _check_identity(ws)
+    # No agent job may start here until the pull and the profile are in: its
+    # guard would take what arrives for the agent's doing, and put it back.
+    with outside_job(ws.bundle) as free:
+        if not free:
+            report.skipped = "an agent job is running here"
+            return report
+        _before_pull(ws, theirs)
+        # Compared by content, not by size and time, when it matters that
+        # nothing is missed: the last copy before this machine writes, and
+        # the first pull of a machine that wrote until now.
+        careful = taking or (ws.local.joinpath(*OWED)).is_file()
+        pulled = _pull(ws, host, address, run, checksum=careful)
+        if pulled.returncode == 0:
+            # Last, and only after everything else arrived: the profile is
+            # what says who writes. A machine that is taking over is the
+            # writer from here on, and not while half the tree is on its way.
+            _install_profile(ws, agreed)
+        # Whatever the pull changed came from the writer, even when it failed
+        # half way, and every local edit is already set aside. Recording the
+        # tree now keeps the next sync from setting the same files aside again.
+        _write_manifest(ws, _scan(ws, known_files or {}))
     if pulled.returncode != 0:
         raise SyncError(f"pull from {ws.peer} failed: {_reason(pulled)}")
+    set_handover(ws, None)
+    note_seen(ws, term=theirs.term, synced_at=_stamp())
     report.pulled = True
     report.pruned = _prune(ws)
     return report
+
+
+def _before_pull(ws: Workspace, theirs: Workspace) -> None:
+    """For a machine that handed the writer role on: has the machine it named
+    taken it as planned? That machine's profile then carries the mark this
+    one wrote into it, which only its last pull from here can have brought.
+    If not (another machine took over, or the named one did without that
+    pull), what this machine held when it stepped down may be on no other
+    machine: it is kept, and owed, before this pull can delete it."""
+    pending = pending_handover(ws)
+    if not pending:
+        return
+    planned = theirs.writer == pending.get("to") and theirs.text(
+        "sync", "handover"
+    ) == pending.get("nonce")
+    if not planned:
+        from brainkit import machines  # (machines imports this module)
+
+        machines.keep_for_recovery(ws, theirs.writer)
+        set_handover(ws, None)  # what is owed is on file now
+
+
+def _install_profile(ws: Workspace, data: bytes) -> None:
+    """Put the profile fetched from the peer in place, compared by content
+    (rsync compares size and time, and two profiles that differ in one name
+    can agree on both)."""
+    path = ws.root / PROFILE_FILENAME
+    try:
+        same = path.read_bytes() == data
+    except OSError:
+        same = False
+    if not same:
+        tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+
+
+def _follow(
+    ws: Workspace, name: str, term: int, report: SyncReport, run: Run, hops: int
+) -> SyncReport:
+    """The writer is ``name`` now (at ``term``): sync with it, once it has
+    taken over. Until its own profile says so nothing is copied from anyone:
+    the machine it takes over from holds a full copy, and this one is not to
+    be replaced by a machine that is still catching up."""
+    told = card_address(_scratch(ws), name)
+    if told:
+        # Remembered: the copy this was read from may be gone next time.
+        note_seen(ws, addresses={name: told})
+    where = told or known_address(ws, name)
+    if not where:
+        raise SyncError(
+            f"{name!r} writes this workspace now (term {term}), and nothing here "
+            f"says where it is: set [sync] peer in {LOCAL_DIRNAME}/"
+            f"{LOCAL_FILENAME} to its address (host:path), then sync again"
+        )
+    if hops >= 3:
+        raise SyncError(
+            "the writer changed again while this machine was following it: sync again"
+        )
+    there, _owner = copy_at(ws, where, run)
+    if there is None:
+        report.skipped = (
+            f"{name} writes this workspace now (term {term}) and cannot be "
+            f"reached at {where}"
+        )
+        return report
+    if there.term > term and there.writer not in ("", name):
+        # It has handed the role on already: follow that, not this.
+        note_seen(ws, term=there.term)
+        if there.writer == ws.machine:
+            return _go_to(ws, name, where, there.term, report, run, hops)
+        return _follow(ws, there.writer, there.term, report, run, hops + 1)
+    if there.writer != name or there.term < term:
+        report.skipped = (
+            f"{name} is taking over as the writer (term {term}) and has not "
+            "finished: nothing was copied"
+        )
+        return report
+    return _go_to(ws, name, where, there.term, report, run, hops)
+
+
+def _go_to(
+    ws: Workspace,
+    name: str,
+    where: str,
+    term: int,
+    report: SyncReport,
+    run: Run,
+    hops: int,
+) -> SyncReport:
+    repoint(ws, where)
+    report.followed = f"{name} at {where}"
+    report.skipped = ""
+    host, path = peer_parts(where)
+    return _exchange(
+        fresh(ws),
+        host,
+        _address(host, path),
+        report,
+        run,
+        expect=name,
+        least=term,
+        hops=hops + 1,
+    )
+
+
+def claims(
+    ws: Workspace, run: Run, *, also: Sequence[str] = ()
+) -> list[tuple[int, str, str, str]]:
+    """What every other reachable copy says about who writes: (term, the
+    writer it names, where that copy is, whose copy it is). The copies are the
+    ones on the roster, the ones this machine learnt of while following the
+    writer, and ``also`` any other address worth asking."""
+    asked = [(card.name, card.address) for card in roster(ws) if card.address]
+    learnt = seen(ws).get("addresses")
+    if isinstance(learnt, dict):
+        asked += [(str(name), str(where)) for name, where in learnt.items()]
+    asked += [("", where) for where in also if where]
+    found: list[tuple[int, str, str, str]] = []
+    done: set[str] = set()
+    for name, where in asked:
+        if name == ws.machine or where in done:
+            continue
+        done.add(where)
+        there, owner = copy_at(ws, where, run)
+        if there is not None and there.text("sync", "writer"):
+            found.append((there.term, there.writer, where, owner or name))
+    return found
+
+
+def _look_elsewhere(ws: Workspace, report: SyncReport, run: Run) -> SyncReport:
+    """The peer cannot be used: is the writer somewhere else?
+
+    Every other copy this machine knows of is asked for its profile, not more
+    than every :data:`LOOK_SECONDS`. The highest term any of them names is
+    remembered whatever comes of it. A copy counts as the writer's only when
+    it says so of itself; the one at the highest term is followed, when it is
+    the only one there. Two at the highest term is a refusal, and a copy that
+    names a later term than any writer found is a reason to wait."""
+    now = time.time()
+    last = seen(ws).get("looked_at")
+    if isinstance(last, int | float) and now - float(last) < LOOK_SECONDS:
+        return report
+    found = [claim for claim in claims(ws, run) if claim[2] != ws.peer]
+    heard = max((term for term, _n, _w, _c in found), default=0)
+    note_seen(ws, looked_at=now, term=heard)
+    own = [(term, name, where) for term, name, where, whose in found if name == whose]
+    if not own:
+        return report
+    top = max(term for term, _name, _where in own)
+    writers = sorted({name for term, name, _where in own if term == top})
+    if len(writers) > 1:
+        raise SyncError(
+            f"{' and '.join(writers)} both say they write this workspace at "
+            f"term {top}; nothing was copied. On the one that should, run "
+            "`brainkit role writer --force --yes`"
+        )
+    later = top > ws.term or (top == ws.term and writers[0] == ws.writer)
+    if not later or top < high_term(ws):
+        # (Below a term this machine has heard of: that writer was replaced
+        # too, by one that does not answer yet.)
+        return report
+    where = next(where for term, name, where in own if term == top)
+    return _go_to(ws, writers[0], where, top, report, run, 0)
 
 
 @contextmanager
@@ -255,6 +831,12 @@ def _fetch_facts(ws: Workspace, host: str, address: str, run: Run) -> str:
         f"--include=/{STATE_DIRNAME}/",
         f"--include={mine}",
         f"--include={mine}{IDENTITY_FILENAME}",
+        # Every machine's card: where to find the writer, should it be another.
+        f"--include=/{STATE_DIRNAME}/*/",
+        f"--include=/{STATE_DIRNAME}/*/{CARD_FILENAME}",
+        # Whose copy it is (a file that is asked for, never synced).
+        f"--include=/{LOCAL_DIRNAME}/",
+        f"--include=/{LOCAL_DIRNAME}/{WHOAMI_FILENAME}",
         "--exclude=*",
     ]
     result = _rsync(run, host, rules, address, f"{scratch}/")
@@ -267,19 +849,47 @@ def _fetch_facts(ws: Workspace, host: str, address: str, run: Run) -> str:
     return ""
 
 
-def _check_writer(ws: Workspace) -> None:
-    """Both ends must name the same writer, or each would overwrite the other."""
+def _peer_profile(ws: Workspace) -> Workspace:
+    """The profile just fetched from the peer, as a bare workspace (which
+    reads ``[sync] writer`` and ``term`` exactly as :func:`workspace.load`
+    would)."""
     try:
         profile = workspace.read_toml(_scratch(ws) / PROFILE_FILENAME)
     except ConfigError as e:
         raise SyncError(f"the peer's profile is unreadable: {e}") from e
-    # A bare Workspace reads [sync] writer exactly as workspace.load would.
-    theirs = Workspace(root=ws.root, config=profile, machine="").writer
-    if theirs != ws.writer:
+    # (Before the first pull this folder has only the profile `init` made,
+    # under whatever name: the writer's replaces it. After that, a peer that
+    # turns out to be another project is not pulled over this one.)
+    theirs = Workspace(root=ws.root, config=profile, machine="")
+    first = not _manifest_path(ws).is_file() and theirs.writer == ws.writer
+    if not first and not _same_workspace(ws, profile):
         raise SyncError(
-            f"the peer's profile names the writer {theirs or '(none)'!r}, this "
-            f"machine expects {ws.writer!r}; nothing was copied"
+            f"the copy at {ws.peer} is another workspace, not {ws.name!r}; "
+            "nothing was copied"
         )
+    return theirs
+
+
+def _leadership(ws: Workspace, theirs: Workspace, expect: str) -> str:
+    """Whether to go on with this peer (``""``), or which machine writes the
+    workspace now and must be followed. Raises when going on could overwrite
+    one writer's work with another's. (A peer that is behind has been turned
+    away before this.)"""
+    if theirs.term > high_term(ws):
+        # Remembered the moment it is seen, whatever comes of this sync: a
+        # takeover from here must go above it.
+        note_seen(ws, term=theirs.term)
+    if theirs.writer == expect:
+        return ""
+    if theirs.term == ws.term or not theirs.text("sync", "writer"):
+        # Both ends at one term must name one writer, or each would overwrite
+        # the other. Nothing but the owner can say which of the two it is.
+        raise SyncError(
+            f"the peer's profile names the writer {theirs.writer or '(none)'!r}, "
+            f"this machine expects {ws.writer!r}; nothing was copied"
+        )
+    # A later term names another writer: the role moved. To this machine?
+    return "" if theirs.writer == ws.machine else theirs.writer
 
 
 def _check_identity(ws: Workspace) -> None:
@@ -333,7 +943,7 @@ def _push(
 
 
 def _pull(
-    ws: Workspace, host: str, address: str, run: Run
+    ws: Workspace, host: str, address: str, run: Run, *, checksum: bool = False
 ) -> subprocess.CompletedProcess[str]:
     """Mirror what the writer owns, in one call.
 
@@ -347,10 +957,15 @@ def _pull(
         f"--exclude=/{_BUNDLE}/{LOCAL_DIRNAME}/",
         *(f"--exclude=/{name}/{ws.machine}/" for name in own),
         *(f"--include=/{name}/" for name in (*WRITER_OWNED, *own)),
-        *(f"--include=/{name}" for name in WRITER_FILES),
+        # (Not the profile: it is put in place last, by content.)
+        *(f"--include=/{name}" for name in WRITER_FILES if name != PROFILE_FILENAME),
         "--exclude=/*",
     ]
     options = ["--delete", "--delay-updates", "--partial", *rules]
+    if checksum:
+        # (A file changed within one second, to the same size, is otherwise
+        # taken for the same file.)
+        options.insert(0, "--checksum")
     return _rsync(run, host, options, address, f"{ws.root}/")
 
 
@@ -603,6 +1218,10 @@ def _refresh(ws: Workspace, run: Run) -> str:
     except SyncError as e:
         problem = str(e)
     if not problem:
+        # (What this machine keeps beside the notes, the saved top of the map
+        # and gold among it, follows what was just changed on the writer.)
+        with contextlib.suppress(OSError, ValueError):
+            refresh_projections(ws.bundle)
         return ""
     return f"\nfiled on the writer; the local copy is not refreshed yet ({problem})"
 

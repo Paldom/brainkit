@@ -125,16 +125,18 @@ def test_machine_warns_when_the_name_is_only_the_hostname(
 
 
 def test_workspace_lists_every_configuration_problem(ws: Workspace) -> None:
+    # Outside any workspace it names the ones this machine knows.
     assert doctor.check_workspace(None) == [
-        Check("workspace", "info", "no workspace here (run `brainkit init`)")
+        Check("workspace", "info", "no workspace here (run `brainkit setup`)"),
+        Check("workspace", "info", f"known here: {ws.name} at {ws.root}"),
     ]
     assert doctor.check_workspace(ws) == [Check("workspace", "ok", str(ws.root))]
-    ws = _configure(ws, '[git]\nmode = "push"\n[dream]\nreview = "never"\n')
+    ws = _configure(ws, '[git]\nmode = "push"\nauto_commit = "always"\n')
     root, *problems = doctor.check_workspace(ws)
     assert root == Check("workspace", "info", str(ws.root))
     assert _statuses(problems) == ["fail", "fail"]
     assert problems[0].detail.startswith("[git] mode = 'push'")
-    assert problems[1].detail.startswith("[dream] review")
+    assert problems[1].detail.startswith("[git] auto_commit")
     assert "brainkit.toml" in problems[0].fix
 
 
@@ -424,15 +426,15 @@ def test_agent_is_checked_only_when_an_agent_job_runs_here(
 ) -> None:
     tools.discard("claude")
     assert doctor.check_agent(ws) == []  # agent jobs are off by default
-    enabled = "[jobs.dream]\nenabled = true\n[jobs.pull]\nenabled = true\n"
+    enabled = "[jobs.research]\nenabled = true\n[jobs.pull]\nenabled = true\n"
     assert doctor.check_agent(_configure(mirror, enabled)) == []  # writer-only jobs
     ws = _configure(ws, enabled)
     (missing,) = doctor.check_agent(ws)
     assert missing.status == "fail"
-    assert missing.detail == "claude is not on PATH; pull, dream cannot run"
+    assert missing.detail == "claude is not on PATH; pull, research cannot run"
     tools.add("claude")
     assert doctor.check_agent(ws) == [
-        Check("agent", "ok", "/usr/bin/claude (runs pull, dream)")
+        Check("agent", "ok", "/usr/bin/claude (runs pull, research)")
     ]
     ws = _configure(ws, enabled + "[agent]\ncommand = []\n")
     (empty,) = doctor.check_agent(ws)
@@ -614,7 +616,7 @@ def test_jobs_fail_after_three_failures_in_a_row(ws: Workspace) -> None:
         ws,
         sync={"failures": 3, "message": "rsync: connection reset"},
         sessions={"failures": 7, "message": "disk full"},
-        dream={"failures": 9, "message": "disabled, so not a finding"},
+        pull={"failures": 9, "message": "disabled, so not a finding"},
         doctor={"failures": 9, "message": "jobs: sync failed 3 times in a row"},
         removed={"failures": 9, "message": "no longer configured"},
     )
@@ -722,7 +724,7 @@ def test_check_includes_the_conditional_checks(
     mirror = _configure(
         mirror,
         '[git]\nmode = "remote"\n'
-        '[jobs.nightly]\nrun = "dream"\nat = "03:00"\non = "testbox"\n'
+        '[jobs.nightly]\nrun = "research"\nat = "03:00"\non = "testbox"\n'
         f'[repos.api]\npath = "{api}"\n',
     )
     now = str(int(time.time()))
@@ -751,7 +753,7 @@ def test_check_never_raises_when_every_program_is_missing(
 ) -> None:
     tools.clear()
     mirror = _configure(
-        mirror, '[git]\nmode = "remote"\n[jobs.dream]\nenabled = true\non = "all"\n'
+        mirror, '[git]\nmode = "remote"\n[jobs.research]\nenabled = true\non = "all"\n'
     )
     checks = doctor.check(mirror, run=_absent, deep=True, home=tmp_path)
     failing = {item.name for item in checks if item.status == "fail"}

@@ -334,6 +334,36 @@ def _originals(ws: Workspace, path: Path, meta: Mapping[str, str]) -> list[Path]
     return []
 
 
+def _keep_private_what_it_fed(
+    files: Mapping[str, Path], slug: str, meta: Mapping[str, str]
+) -> None:
+    """Before a private source of a research run is deleted: the run's pages,
+    which were written from it, say "private" in today's word. Once the source
+    is gone nothing else records that they rest on it, and an older setup's
+    default label would be taken for nobody's decision (`privacy research`)."""
+    from brainkit import privacy
+
+    if meta.get("type") != "source" or not privacy.is_private(meta.get("sensitivity")):
+        return
+    runs = {meta.get("project", ""), *_read_list(meta.get("projects", ""))} - {""}
+    line = f'sensitivity: "{privacy.PRIVATE}"\n'
+    for other, path in files.items():
+        if other == slug:
+            continue
+        text = path.read_text(encoding="utf-8")
+        page = parse_note(text).meta
+        project = page.get("project", "")
+        if (
+            page.get("type") in ("topic", "domain", "report")
+            and page.get("sensitivity") == privacy.OLD_SETUP_DEFAULT
+            and any(run == project or run.startswith(f"{project}/") for run in runs)
+            and project
+        ):
+            head, fence, rest = text.partition("\n---\n")
+            head = _LABEL.sub(line, head + "\n", count=1).rstrip("\n")
+            _atomic_write(path, f"{head}{fence}{rest}")
+
+
 def purge(ws: Workspace, only: Sequence[str] = ()) -> list[str]:
     """Delete what was forgotten: each note, and the original a record was
     filed from (writer). ``only`` limits it to the ids the owner was shown and
@@ -358,6 +388,7 @@ def purge(ws: Workspace, only: Sequence[str] = ()) -> list[str]:
                     late[old] = _former_row(old, mine.get(old), claims)
             if late:
                 _save(ws, {**_own(ws), **late})
+            _keep_private_what_it_fed(files, slug, meta)
             for original in _originals(ws, path, meta):
                 _remove_tree(original) if original.is_dir() else original.unlink()
             path.unlink()

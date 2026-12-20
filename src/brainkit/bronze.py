@@ -416,6 +416,23 @@ def _store(
     envelope is written, and it becomes the item's latest.
     """
     directory = ws.raw / envelope.channel / item_key(envelope.external_id)
+    if envelope.external_id.endswith(_DESCRIPTION_SUFFIX) and not relabel:
+        # What someone wrote down of a picture or a recording says what that
+        # holds: it is at least as private, and used as that may be used.
+        described = _revisions(
+            ws.raw
+            / envelope.channel
+            / item_key(envelope.external_id.removesuffix(_DESCRIPTION_SUFFIX))
+        )
+        if described and sensitivity_rank(described[-1].sensitivity) > sensitivity_rank(
+            envelope.sensitivity
+        ):
+            envelope = dataclasses.replace(
+                envelope,
+                sensitivity=described[-1].sensitivity,
+                use=envelope.use or described[-1].use,
+                scope_reason="it describes a private original",
+            )
     if not directory.exists() and record_slug(
         envelope.channel, envelope.external_id
     ) in hidden(ws.bundle):
@@ -1352,7 +1369,12 @@ def normalize(ws: Workspace) -> NormalizeReport:
             # The record on file is of an earlier revision. It stays, as the
             # last text that could be read, under what is said of the item
             # NOW: its label, and whether it is gold.
-            for old in reversed(item.revisions[:-1]) if slug in known else ():
+            on_file = (
+                ws.bundle / NOTES_DIRNAME / RECORDS_DIRNAME / f"{slug}.md"
+            ).is_file()
+            # (On file: also a record an older version dated, which `known`
+            # leaves out so that it is filed again.)
+            for old in reversed(item.revisions[:-1]) if on_file else ():
                 body = _text_of(item.directory / old.filename)[0]
                 if body:
                     shown = dataclasses.replace(

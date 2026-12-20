@@ -48,6 +48,7 @@ from brainkit.brain import (
     LABELS,
     Corpus,
     WriterBusyError,
+    in_job_window,
     read_ceiling,
     refresh_projections,
 )
@@ -1251,6 +1252,16 @@ def _answer(args: argparse.Namespace, ws: Workspace) -> int:
             if code == 0:
                 questions.close(ws, asked.id, word)
             return code
+    if todo and asked.kind == "privacy" and _moved_on(ws, asked):
+        # What was asked about is no longer what the item says: the answer
+        # is not carried over to text the owner was never asked about.
+        questions.close(ws, asked.id, "overtaken")
+        _warn(
+            f"Error: {asked.subject} was captured again after {asked.id} was "
+            "asked, so the answer is not applied. To change what it is now: "
+            f"brainkit label {asked.subject} public|private"
+        )
+        return 1
     if todo:
         from brainkit import cli  # (cli imports this module)
 
@@ -1261,6 +1272,28 @@ def _answer(args: argparse.Namespace, ws: Workspace) -> int:
     questions.close(ws, asked.id, word)
     _say(f"{asked.id}: {word}")
     return 0
+
+
+def _moved_on(ws: Workspace, asked: questions.Question) -> bool:
+    """Whether the item a privacy question is about holds other bytes now than
+    when it was asked."""
+    for item in bronze.items(ws):
+        latest = item.latest
+        if bronze.record_slug(latest.channel, latest.external_id) != asked.subject:
+            continue
+        try:
+            # (A question is put just after its capture, and is dated to the
+            # second: that second counts as before it.)
+            limit = dt.datetime.fromisoformat(asked.asked_at) + dt.timedelta(seconds=1)
+            then = [
+                e
+                for e in item.revisions
+                if dt.datetime.fromisoformat(e.captured_at) <= limit
+            ]
+        except ValueError:
+            return False
+        return bool(then) and then[-1].sha256 != latest.sha256
+    return False
 
 
 def _privacy(args: argparse.Namespace, ws: Workspace) -> int:
@@ -1325,6 +1358,15 @@ def _privacy(args: argparse.Namespace, ws: Workspace) -> int:
         code, output = sync.on_writer(ws, ["privacy", args.action, args.value, *more])
         (_say if code == 0 else _warn)(output.rstrip())
         return code
+    if in_job_window(ws.bundle):
+        # (A job puts back whatever changed outside its folder while its
+        # agent ran: this change would be said to be made, and then undone.)
+        _warn(
+            "Error: an agent job is running in this workspace, and its end "
+            "would undo this change. Say it again when the job has ended "
+            "(`brainkit jobs status`)"
+        )
+        return 1
     with workspace.writing(ws) as writer:
         if not writer:
             raise ConfigError("the profile cannot be written from here right now")

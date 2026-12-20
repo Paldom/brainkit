@@ -2124,3 +2124,94 @@ def test_a_memo_with_an_address_that_marks_itself_private_is_private(
     )
     (filed,) = ingest_notes(memo, ws.bundle).written
     assert privacy.is_private(parse_note(filed.read_text("utf-8")).meta["sensitivity"])
+
+
+# --- round 20 (the released code): what had been left open -------------------------
+
+
+def test_a_record_an_older_version_dated_still_takes_the_newest_label(
+    ws: Workspace, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rule = str(put(tmp_path, "rule.md", "Commit messages are written in English.\n"))
+    cli(capsys, ws, "capture", rule, "--id", "policy")
+    slug = bronze.record_slug("file", "policy")
+    filed = next((ws.bundle / "notes").rglob(f"{slug}.md"))
+    text = filed.read_text("utf-8")
+    captured = parse_note(text).meta["captured"]
+    # (As 0.7.0 wrote it: dated with the day it was kept.)
+    filed.write_text(text.replace("---\n", f'---\npublished: "{captured}"\n', 1))
+    picture = tmp_path / "revised.png"
+    picture.write_bytes(b"\x89PNG\r\n\x1a\n")
+    cli(capsys, ws, "capture", str(picture), "--id", "policy", "--private")
+    note = parse_note(filed.read_text("utf-8"))
+    assert privacy.is_private(note.meta["sensitivity"])
+
+
+def test_an_answer_is_not_carried_over_to_what_was_captured_since(
+    ws: Workspace,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import datetime as dt
+
+    draft = str(put(tmp_path, "draft.md", "Strictly confidential: a draft.\n"))
+    cli(capsys, ws, "capture", draft, "--id", "memo")
+    (asked,) = questions.waiting(ws)
+    # (As when the writer filed a newer revision before it heard the question.)
+    later = dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
+    monkeypatch.setattr(
+        bronze, "_now", lambda: later.isoformat(timespec="microseconds")
+    )
+    bronze.capture(
+        ws,
+        b"The final price.\n",
+        channel="file",
+        external_id="memo",
+        filename="final.md",
+        sensitivity="private",
+    )
+    code, _, err = cli(capsys, ws, "answer", asked.id, "public")
+    assert code == 1 and "captured again" in err
+    assert privacy.is_private(label_of(ws, "memo")) and questions.waiting(ws) == []
+
+
+def test_pages_of_a_run_stay_private_after_their_private_source_is_purged(
+    ws: Workspace, tmp_path: Path
+) -> None:
+    with (ws.root / "brainkit.toml").open("a", encoding="utf-8") as handle:
+        handle.write('\n[intake]\nsensitivity = "restricted"\n')
+    ws = wsp.load(ws.root)
+    report = ingest_research_project(make_project(tmp_path), ws.bundle)
+    mine = report.source_notes[0]
+    curate.label(ws, mine.stem, "private")
+    curate.forget(ws, [mine.stem])
+    curate.purge(ws)
+    assert not mine.exists()
+    curate.open_research(ws, dry_run=False)
+    assert 'sensitivity: "private"' in report.topic_note.read_text("utf-8")
+
+
+def test_a_privacy_rule_is_not_changed_while_a_job_would_undo_it(
+    ws: Workspace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from brainkit.brain import job_window
+
+    with job_window(ws.bundle):
+        code, out, err = cli(capsys, ws, "privacy", "term", "Heron")
+    assert code == 1 and "would undo this change" in err and not out
+    assert privacy.terms(wsp.load(ws.root)) == []
+    assert cli(capsys, ws, "privacy", "term", "Heron")[0] == 0
+
+
+def test_a_description_is_as_private_as_what_it_describes(
+    ws: Workspace, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    picture = tmp_path / "board.png"
+    picture.write_bytes(b"\x89PNG\r\n\x1a\n")
+    cli(capsys, ws, "capture", str(picture), "--private", "--use", "totals only")
+    said = str(put(tmp_path, "board.png.description.md", "Revenue: 4.2 million.\n"))
+    cli(capsys, ws, "capture", said)
+    held = {i.latest.external_id: i.latest for i in bronze.items(ws)}
+    described = held["board.png.description.md"]
+    assert privacy.is_private(described.sensitivity) and described.use == "totals only"

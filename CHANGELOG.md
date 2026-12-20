@@ -158,6 +158,28 @@ material is public unless something marks it private.
 - A machine whose host name changed could end up with no writer; the name is
   pinned now.
 
+### Known limits
+
+- A writer that was replaced while it slept can file for up to 15 minutes before
+  it looks at its peers again; it then keeps a full copy and re-sends what only
+  it held. What it re-sends is ordered by its own times, so a later edit, label
+  or gold mark made there can stand over an earlier one made on the new writer.
+  Nothing is deleted, and the owner is told what differed.
+- Two mirrors that capture the same item before the writer has filed either are
+  admitted machine by machine: the later, public one can stand over the earlier,
+  private one. A mirror that captures A, B, A under one id between two syncs
+  loses the last A.
+- A research run is readable for the moment between the writing of its notes and
+  the privacy pass that ends the same ingest. A run that was run again in place
+  after its pack was stored keeps the first copy in `raw/research/`.
+- The quotation check compares added lines, not runs of words that span an old
+  and a new line. A page imported with its own `content_from` line is taken at
+  its word.
+- The count of what is new since the last session counts a source shared by two
+  research runs once for each.
+- Search is by words: a question that shares no word with a note does not find
+  it unless a second phrasing is given.
+
 ## [0.7.0] - 2026-12-07
 
 ### Added

@@ -20,6 +20,17 @@ and this project adheres to
   the web, where those words are part of what the page says.
 - **A machine that steps aside for a new writer rebuilds what it saved beside
   the notes** (the top of the map and the gold in it) after its first pull.
+- **An answer to a privacy question is not applied to text captured after the
+  question was asked.** The question is closed as overtaken and `answer` says to
+  use `label`.
+- **`privacy term|path|default|source` is refused while an agent job runs** in
+  the workspace: the job's end would undo the change. It says to repeat it then.
+- **A description (`<name>.description.md`) is at least as private as the
+  picture or recording it describes**, and takes its use note.
+- **When the newest revision of an item cannot be read, its record takes the
+  newest label also for a record that 0.7.0 dated** with the day it was kept.
+- **Purging a private source of a research run leaves the run's pages private**
+  in today's word, so `privacy research public` does not open them later.
 
 ## [0.8.0] - 2026-12-20
 

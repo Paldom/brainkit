@@ -786,6 +786,14 @@ def _sweep_items(
         ("", slug): sweep.Item("", brain_dir, slug, mine.by_slug[slug][0])
         for slug in atlas.Atlas(mine).yours
     }
+    if read_ceiling():
+        with counting_everything():
+            whole = Corpus(brain_dir)
+            every = set(atlas.Atlas(whole).yours)
+            with contextlib.suppress(atlas.MapError):
+                # (Not the ones already counted as hidden matches of the scope.)
+                every -= set(in_scope(whole))
+        unseen += len(every - {slug for _brain, slug in own})
     return list((own | items).values()), scope, unseen
 
 
@@ -1160,9 +1168,14 @@ def _bundle_command(
         )
         for warning in notes_report.warnings:
             print(f"  warning: {warning}", file=sys.stderr)
-        for line in notes_report.impact:
-            # An update can stale what was built on it: say so, now.
-            print(f"  impact: {line}")
+        if notes_report.impact and getattr(args, "in_public_output", False):
+            # (Here the notes built on it are counted, not named: one of them
+            # may be private.)
+            print(f"  impact: {len(notes_report.impact)} line(s); --show-private")
+        else:
+            for line in notes_report.impact:
+                # An update can stale what was built on it: say so, now.
+                print(f"  impact: {line}")
         for reason in notes_report.refused:
             print(f"  refused {reason}", file=sys.stderr)
         if notes_report.refused:

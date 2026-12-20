@@ -2215,3 +2215,105 @@ def test_a_description_is_as_private_as_what_it_describes(
     held = {i.latest.external_id: i.latest for i in bronze.items(ws)}
     described = held["board.png.description.md"]
     assert privacy.is_private(described.sensitivity) and described.use == "totals only"
+
+
+# --- round 21 (main after the follow-ups) --------------------------------------------
+
+
+def test_a_watched_folders_question_is_answered_on_its_own_machine(
+    ws: Workspace,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from brainkit import sync
+
+    monkeypatch.setenv("BRAINKIT_MACHINE", "laptop")
+
+    def on_writer(_ws: Workspace, argv: list[str], **_: object) -> tuple[int, str]:
+        raise AssertionError(f"sent to the writer: {argv}")
+
+    monkeypatch.setattr(sync, "on_writer", on_writer)
+    folder = tmp_path / "contracts"
+    folder.mkdir()
+    assert cli(capsys, ws, "watch", "add", str(folder))[0] == 0
+    (asked,) = [q for q in questions.waiting(wsp.load(ws.root)) if q.kind == "source"]
+    word = next(w for w, todo in asked.answers.items() if todo)
+    assert cli(capsys, ws, "answer", asked.id, word)[0] == 0
+    assert not [q for q in questions.waiting(wsp.load(ws.root)) if q.kind == "source"]
+
+
+def test_an_answer_the_writer_has_not_heard_the_question_of_waits_for_a_sync(
+    ws: Workspace,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from brainkit import sync
+
+    monkeypatch.setenv("BRAINKIT_MACHINE", "laptop")
+    sent: list[list[str]] = []
+
+    def on_writer(_ws: Workspace, argv: list[str], **_: object) -> tuple[int, str]:
+        sent.append(argv)
+        return 1, "Error: no question 'q-x'\n"
+
+    monkeypatch.setattr(sync, "on_writer", on_writer)
+    draft = str(put(tmp_path, "draft.md", "Strictly confidential: a draft.\n"))
+    cli(capsys, ws, "capture", draft, "--id", "memo")
+    (asked,) = questions.waiting(wsp.load(ws.root))
+    code, _, err = cli(capsys, ws, "answer", asked.id, "public")
+    # (No `label ... public` is sent on the mirror's own reading of the item.)
+    assert code == 1 and "brainkit sync" in err and len(sent) == 1
+    assert len(questions.waiting(wsp.load(ws.root))) == 1
+
+
+def test_a_description_follows_a_picture_made_private_later(
+    ws: Workspace, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    picture = tmp_path / "board.png"
+    picture.write_bytes(b"\x89PNG\r\n\x1a\n")
+    cli(capsys, ws, "capture", str(picture))
+    said = str(put(tmp_path, "board.png.description.md", "Revenue: 4.2 million.\n"))
+    cli(capsys, ws, "capture", said)
+    assert label_of(ws, "board.png.description.md") == "public"
+    cli(capsys, ws, "capture", str(picture), "--private")
+    assert privacy.is_private(label_of(ws, "board.png.description.md"))
+    with reading_under("public"):
+        assert not search(ws.bundle, "revenue million")
+
+
+def test_round_21_details(
+    ws: Workspace, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from brainkit.brain import job_window
+
+    # A watched folder's rule is not changed while a job would undo it.
+    folder = tmp_path / "contracts"
+    folder.mkdir()
+    with job_window(ws.bundle):
+        code, _, err = cli(capsys, ws, "watch", "add", str(folder), "--private")
+    assert code == 1 and "would undo this change" in err
+    # A channel whose ids would start like another's is refused at capture.
+    keep(ws, "East.", channel="engineering-east", external_id="README.md")
+    page = str(put(tmp_path, "README.md", "West.\n"))
+    code, _, err = cli(capsys, ws, "capture", page, "--channel", "engineering-west")
+    assert code == 2 and "would start the same" in err
+    # The MCP server judges the address of what it keeps, too.
+    with (ws.root / "brainkit.toml").open("a", encoding="utf-8") as handle:
+        handle.write('\n[privacy]\nterms = ["Heron"]\n')
+    server = Server(ws.bundle, wsp.load(ws.root))
+    at = {"title": "Renewal", "url": "https://crm.test/Heron"}
+    kept = tool(server, "capture", text="The renewal closes in June.", **at)
+    assert kept["structuredContent"]["privacy"] != "public"
+
+
+def test_a_capped_sweep_counts_the_owners_own_records_it_does_not_show(
+    ws: Workspace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    keep(ws, "The ledger ships in May.", external_id="a", sensitivity="public")
+    keep(ws, "The margin is 22%.", external_id="b", sensitivity="private")
+    at = ("--max-sensitivity", "public", "sweep")
+    code, out, _ = cli(capsys, ws, *at, "start", "--query", "ledger")
+    said = cli(capsys, ws, *at, "status", out.split()[1])[1]
+    assert code == 0 and "1 private note(s) are hidden from this reader" in said

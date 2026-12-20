@@ -348,7 +348,8 @@ class Server:
             self.ws,
             said=said or (privacy.PRIVATE if use else ""),
             channel=channel,
-            name=title,
+            # (What a reader of the note is shown: its address too.)
+            name=f"{title} {url}",
             text=text,
         )
         envelope, created = bronze.capture(

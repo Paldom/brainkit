@@ -401,6 +401,37 @@ WATCHED = "in a folder the brain watches"
 def _store(
     ws: Workspace, payload: bytes, envelope: Envelope, *, relabel: bool = False
 ) -> tuple[Envelope, bool]:
+    """:func:`_store_one`, and then: what describes the item is made as private
+    as the item has just become (a description kept while a picture was still
+    public does not stay behind when the picture is made private)."""
+    stored, created = _store_one(ws, payload, envelope, relabel=relabel)
+    if created and not stored.external_id.endswith(_DESCRIPTION_SUFFIX):
+        directory = (
+            ws.raw
+            / stored.channel
+            / item_key(f"{stored.external_id}{_DESCRIPTION_SUFFIX}")
+        )
+        said = _revisions(directory)
+        if said and sensitivity_rank(stored.sensitivity) > sensitivity_rank(
+            said[-1].sensitivity
+        ):
+            _store_one(
+                ws,
+                (directory / said[-1].filename).read_bytes(),
+                dataclasses.replace(
+                    said[-1],
+                    sensitivity=stored.sensitivity,
+                    use=said[-1].use or stored.use,
+                    scope_reason="it describes a private original",
+                    captured_at=_now(),
+                ),
+            )
+    return stored, created
+
+
+def _store_one(
+    ws: Workspace, payload: bytes, envelope: Envelope, *, relabel: bool = False
+) -> tuple[Envelope, bool]:
     """Put one observation of an item into ``raw/`` (writer).
 
     Seeing an item again never makes it less private than it is here: only the

@@ -1242,16 +1242,25 @@ def _answer(args: argparse.Namespace, ws: Workspace) -> int:
         )
         return 2
     todo = list(asked.answers.get(word, ()))
-    if todo and not ws.is_writer:
+    # (A watched folder is this machine's own: its rule is in this machine's
+    # settings, and its answer is carried out here.)
+    here = bool(todo) and todo[0] == "watch"
+    if todo and not here and not ws.is_writer:
         # The writer knows whether the question still stands (a newer
         # revision may have settled it there): it is asked, not told what to
-        # relabel. One it has never heard of was put on this machine.
+        # relabel. One it has not heard of yet is about something still on
+        # its way: the answer waits for the sync that brings both.
         code, output = sync.on_writer(ws, ["answer", asked.id, word])
-        if code == 0 or "no question" not in output:
-            (_say if code == 0 else _warn)(output.rstrip())
-            if code == 0:
-                questions.close(ws, asked.id, word)
-            return code
+        if code != 0 and "no question" in output:
+            _warn(
+                f"Error: {ws.writer} has not received {asked.id} yet. Run "
+                "`brainkit sync`, then answer again"
+            )
+            return 1
+        (_say if code == 0 else _warn)(output.rstrip())
+        if code == 0:
+            questions.close(ws, asked.id, word)
+        return code
     if todo and asked.kind == "privacy" and _moved_on(ws, asked):
         # What was asked about is no longer what the item says: the answer
         # is not carried over to text the owner was never asked about.
@@ -1522,7 +1531,28 @@ def _normalize_now(ws: Workspace, quiet: bool = False) -> None:
         _warn(f"  pending: {line}")
 
 
+def _alike(ws: Workspace, channel: str) -> list[str]:
+    """Channels the brain holds records of whose ids start as ``channel``'s
+    would (an id starts with ten letters of where a record came from)."""
+    start = workspace._id_start(channel)
+    return [
+        held.name
+        for held in (ws.raw.iterdir() if ws.raw.is_dir() else ())
+        if held.is_dir()
+        and held.name != channel
+        and workspace._id_start(held.name) == start
+        and any(held.iterdir())
+    ]
+
+
 def _capture(args: argparse.Namespace, ws: Workspace) -> int:
+    clash = _alike(ws, args.channel)
+    if clash:
+        _warn(
+            f"Error: the brain holds records filed as {clash[0]!r}, and ids made "
+            f"for --channel {args.channel} would start the same: use another name"
+        )
+        return 2
     if args.stdin == bool(args.paths):
         _warn("Error: give files to capture, or --stdin (not both)")
         return 2
@@ -2406,6 +2436,13 @@ def _watch(args: argparse.Namespace, ws: Workspace) -> int:
     local = ws.local / workspace.LOCAL_FILENAME
     flag = f'brainkit --workspace "{ws.name}"'
     if args.action in ("add", "set"):
+        if in_job_window(ws.bundle):
+            _warn(
+                "Error: an agent job is running in this workspace, and its end "
+                "would undo this change. Say it again when the job has ended "
+                "(`brainkit jobs status`)"
+            )
+            return 1
         if args.private and args.public:
             _warn("Error: --private or --public, not both")
             return 2
@@ -2433,15 +2470,7 @@ def _watch(args: argparse.Namespace, ws: Workspace) -> int:
             )
             return 1
         name = args.name or onboard._slug(folder.name)[:32]
-        start = workspace._id_start(name)
-        alike = [
-            held.name
-            for held in (ws.raw.iterdir() if ws.raw.is_dir() else ())
-            if held.is_dir()
-            and held.name != name
-            and workspace._id_start(held.name) == start
-            and any(held.iterdir())
-        ]
+        alike = _alike(ws, name)
         if alike:
             # (Another machine's watched folder, most likely: ids start with
             # ten letters of where a record came from.)

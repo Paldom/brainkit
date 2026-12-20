@@ -29,6 +29,21 @@ and this project adheres to
   picture or recording it describes**, and takes its use note.
 - **When the newest revision of an item cannot be read, its record takes the
   newest label also for a record that 0.7.0 dated** with the day it was kept.
+- **A watched folder's question is answered on the machine that watches it.** On
+  a mirror the answer was sent to the writer, which has no such folder, and the
+  question stayed open (since 0.8.0).
+- **An answer the writer has not heard the question of waits for a sync**
+  instead of being carried out on the mirror's own reading of the item.
+- **A description follows its original whichever came first**: making a picture
+  private makes a description kept earlier private too.
+- **`watch add|set` is refused while an agent job runs**, like `privacy`.
+- **`capture --channel` is refused when its record ids would start like those of
+  a source the brain already holds.**
+- **The MCP `capture` judges the address of what it keeps**, like the title and
+  the text.
+- **In a public output's folder `ingest-notes` counts the notes built on an
+  updated page; it does not name them.**
+- **A sweep under a ceiling counts the owner's own records it does not show.**
 - **Purging a private source of a research run leaves the run's pages private**
   in today's word, so `privacy research public` does not open them later.
 

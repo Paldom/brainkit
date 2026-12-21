@@ -8,6 +8,10 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-21
+
+Fixes found by reviewing 0.8.0 after its release. Nothing new to learn.
+
 ### Fixed
 
 - **The four check words of a sweep batch are always four different words.** Two
@@ -943,7 +947,8 @@ frontmatter and regenerate the indexes.
 - Full toolchain: uv packaging, ruff, strict mypy, pytest with branch coverage,
   pre-commit, CI quality gate, and release automation.
 
-[unreleased]: https://github.com/Paldom/brainkit/compare/v0.8.0...HEAD
+[unreleased]: https://github.com/Paldom/brainkit/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/Paldom/brainkit/releases/tag/v0.8.1
 [0.8.0]: https://github.com/Paldom/brainkit/releases/tag/v0.8.0
 [0.7.0]: https://github.com/Paldom/brainkit/releases/tag/v0.7.0
 [0.6.0]: https://github.com/Paldom/brainkit/releases/tag/v0.6.0

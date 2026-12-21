@@ -68,7 +68,7 @@ class Question:
 
 
 def _now() -> str:
-    return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    return dt.datetime.now(dt.UTC).isoformat(timespec="microseconds")
 
 
 def question_id(kind: str, subject: str) -> str:

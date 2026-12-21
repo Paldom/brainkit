@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 from email import message_from_bytes, policy
 from pathlib import Path
 
-from brainkit import privacy, sessions, workspace
+from brainkit import parse_note, privacy, sessions, workspace
 from brainkit.brain import (
     LABELS,
     NOTES_DIRNAME,
@@ -766,7 +766,9 @@ def _capture_batch(
                 # heard of the term), and one an agent brought that marks
                 # itself private is too.
                 text = privacy.readable(data.decode("utf-8", errors="replace"))
-                term = privacy.named_term(ws, envelope.title, text)
+                term = privacy.named_term(
+                    ws, envelope.title, envelope.external_id, envelope.link, text
+                )
                 words = "" if term or trusted else privacy.marker(text)
                 # (And what its source's table says NOW: a mirror may have
                 # pulled it before it heard the owner made the source private.)
@@ -915,7 +917,7 @@ def _admit_all(ws: Workspace, root: Path, report: AdmitReport) -> None:
             if manifest is None:
                 report.waiting.append(label)
                 continue
-            if (batch / "result.json").is_file():
+            if batch.name.startswith(PACK_PREFIX) and (batch / "result.json").is_file():
                 sent = manifest.get("forced")
                 sent = sent if isinstance(sent, dict) else {}
                 name = str(sent.get("pack") or batch.name.removeprefix(PACK_PREFIX))
@@ -1381,6 +1383,8 @@ def normalize(ws: Workspace) -> NormalizeReport:
         report.pending.append("an agent job is running: filing waits until it ends")
         return report
     known = _existing_records(ws.bundle)
+    records = ws.bundle / NOTES_DIRNAME / RECORDS_DIRNAME
+    on_file_before = {p.stem for p in records.glob("*.md")}
     staging = _scratch(ws.local / "staging", RECORDS_NAMESPACE)
     staged = 0
     channel_of: dict[str, str] = {}
@@ -1413,10 +1417,25 @@ def normalize(ws: Workspace) -> NormalizeReport:
                     )
                     item = dataclasses.replace(item, revisions=(*item.revisions, shown))
                     break
+            if not body and on_file:
+                # (No revision can be read on this machine: the text that is
+                # on file stays, and is tried again when a converter is here.)
+                body = parse_note(
+                    (records / f"{slug}.md").read_text(encoding="utf-8")
+                ).body.strip()
+                if body:
+                    shown = dataclasses.replace(latest, sha256="0" * 64)
+                    item = dataclasses.replace(item, revisions=(*item.revisions, shown))
             if not body:
                 continue
         term = (
-            privacy.named_term(ws, latest.title, privacy.readable(body))
+            privacy.named_term(
+                ws,
+                latest.title,
+                latest.external_id,
+                latest.link,
+                privacy.readable(body),
+            )
             if not stale
             and latest.sensitivity == SENSITIVITIES[0]
             and latest.scope_reason != OWNER_SAID_PUBLIC
@@ -1459,7 +1478,7 @@ def normalize(ws: Workspace) -> NormalizeReport:
         Counter(
             channel_of.get(slug, sessions.RECORD_CHANNEL)
             for slug in report.written
-            if slug not in known
+            if slug not in on_file_before
         ),
     )
     return report

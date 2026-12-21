@@ -348,8 +348,8 @@ def _keep_private_what_it_fed(
     runs = {meta.get("project", ""), *_read_list(meta.get("projects", ""))} - {""}
     line = f'sensitivity: "{privacy.PRIVATE}"\n'
     for other, path in files.items():
-        if other == slug:
-            continue
+        if other == slug or not path.is_file():
+            continue  # (itself, or a note this same purge deleted a moment ago)
         text = path.read_text(encoding="utf-8")
         page = parse_note(text).meta
         project = page.get("project", "")

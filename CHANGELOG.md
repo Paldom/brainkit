@@ -44,6 +44,31 @@ and this project adheres to
 - **In a public output's folder `ingest-notes` counts the notes built on an
   updated page; it does not name them.**
 - **A sweep under a ceiling counts the owner's own records it does not show.**
+- **Purging two private sources of one research run at once no longer stops half
+  way** (an error introduced with the fix below).
+- **A private term in the id, link or address counts wherever an item is
+  judged**: when the writer admits what a mirror queued, when a record is filed,
+  and when a page is imported.
+- **A pulled file that happens to be called `result.json` is not taken for a
+  research run.** Only a batch brainkit named a pack is one.
+- **When no revision of an item can be read on this machine, the text on file
+  stays under the newest label**, and is tried again when a converter is there.
+- **A question is dated to the microsecond**, so an answer is not applied to
+  text captured in the same second after it.
+- **A name that is set up (a watched folder, a source, a link) counts for the id
+  clash check before its first record.**
+- **`privacy`, `watch` and `sources` without an action are refused in a public
+  output's folder** without `--show-private`: they list terms and use notes.
+- **A linked file that marks itself "confidential" is kept private**, as in a
+  watched folder.
+- **A research run inside a watched folder is reported as left out**, with what
+  to do, instead of being passed over silently.
+- **`sweep start` under a ceiling says how many notes are hidden** also when
+  none can be shown.
+- **A deletion at the source that only a replaced writer saw is said again**
+  when that machine steps aside, so the record does not come back.
+- **What is new since the last session no longer counts the records an upgrade
+  files again.**
 - **Purging a private source of a research run leaves the run's pages private**
   in today's word, so `privacy research public` does not open them later.
 

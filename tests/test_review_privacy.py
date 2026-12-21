@@ -2317,3 +2317,145 @@ def test_a_capped_sweep_counts_the_owners_own_records_it_does_not_show(
     code, out, _ = cli(capsys, ws, *at, "start", "--query", "ledger")
     said = cli(capsys, ws, *at, "status", out.split()[1])[1]
     assert code == 0 and "1 private note(s) are hidden from this reader" in said
+
+
+# --- round 22 ------------------------------------------------------------------------
+
+
+def test_purging_two_private_sources_of_a_run_at_once(
+    ws: Workspace, tmp_path: Path
+) -> None:
+    with (ws.root / "brainkit.toml").open("a", encoding="utf-8") as handle:
+        handle.write('\n[intake]\nsensitivity = "restricted"\n')
+    ws = wsp.load(ws.root)
+    report = ingest_research_project(make_project(tmp_path), ws.bundle)
+    slugs = [path.stem for path in report.source_notes]
+    for slug in slugs:
+        curate.label(ws, slug, "private")
+    curate.forget(ws, slugs)
+    done = curate.purge(ws)
+    assert [line for line in done if line.startswith("deleted")] == [
+        f"deleted {slug}" for slug in sorted(slugs)
+    ] or len([line for line in done if line.startswith("deleted")]) == 2
+
+
+def test_what_a_writer_admits_is_judged_by_its_id_and_link_too(
+    ws: Workspace, tmp_path: Path
+) -> None:
+    with (ws.root / "brainkit.toml").open("a", encoding="utf-8") as handle:
+        handle.write('\n[privacy]\nterms = ["Heron"]\n')
+    ws = wsp.load(ws.root)
+    batch = tmp_path / "cap-1"
+    put(batch, "a.md", "The renewal figures.\n")
+    sent = {"channel": "file", "external_id": "Heron", "sensitivity": "public"}
+    put(batch, "a.md.envelope.json", json.dumps(sent))
+    put(batch, "b.md", "Other figures.\n")
+    sent = {**sent, "external_id": "b", "link": "https://crm.test/Heron"}
+    put(batch, "b.md.envelope.json", json.dumps(sent))
+    bronze.capture_batch(ws, batch, trusted=True)
+    assert all(privacy.is_private(i.latest.sensitivity) for i in bronze.items(ws))
+    # An imported page whose address names the term, too.
+    page = put(
+        tmp_path,
+        "pricing.md",
+        '---\ntitle: "Pricing"\nurl: "https://crm.test/Heron"\n---\n\nForty million.\n',
+    )
+    (filed,) = ingest_notes(page, ws.bundle).written
+    assert privacy.is_private(parse_note(filed.read_text("utf-8")).meta["sensitivity"])
+
+
+def test_a_pulled_file_called_result_json_is_no_research_pack(
+    ws: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BRAINKIT_MACHINE", "laptop")
+    laptop = wsp.load(ws.root)
+    folder = laptop.root / "scratch-pull"
+    put(folder, "result.json", '{"topic": "Orchid acquisition"}')
+    put(folder, "result.json.envelope.json", json.dumps({"external_id": "m1"}))
+    forced = {"channel": "meetings", "sensitivity": "private"}
+    bronze.publish_batch(laptop, folder, "pull-job1-meetings", forced=forced)
+    monkeypatch.setenv("BRAINKIT_MACHINE", "testbox")
+    ws = wsp.load(ws.root)
+    admitted = bronze.admit(ws)
+    assert admitted.packs == [] and not (ws.raw / "research").exists()
+    (item,) = bronze.items(ws)
+    assert item.channel == "meetings" and privacy.is_private(item.latest.sensitivity)
+
+
+def test_when_no_revision_can_be_read_the_filed_text_takes_the_newest_label(
+    ws: Workspace,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rule = str(put(tmp_path, "rule.md", "Commit messages are written in English.\n"))
+    cli(capsys, ws, "capture", rule, "--id", "policy")
+    slug = bronze.record_slug("file", "policy")
+    # (As on a machine with no converter for what the item is kept as.)
+    monkeypatch.setattr(bronze, "_text_of", lambda _path: ("", "no converter here"))
+    cli(capsys, ws, "capture", rule, "--id", "policy", "--private")
+    note = parse_note(
+        next((ws.bundle / "notes").rglob(f"{slug}.md")).read_text("utf-8")
+    )
+    assert privacy.is_private(note.meta["sensitivity"]) and "English" in note.body
+
+
+def test_an_answer_does_not_open_what_was_captured_a_moment_after_the_question(
+    ws: Workspace, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draft = str(put(tmp_path, "draft.md", "Strictly confidential: a draft.\n"))
+    cli(capsys, ws, "capture", draft, "--id", "memo")
+    (asked,) = questions.waiting(ws)
+    bronze.capture(
+        ws,
+        b"The price is 40 million.\n",
+        channel="file",
+        external_id="memo",
+        filename="final.md",
+        sensitivity="private",
+    )
+    assert cli(capsys, ws, "answer", asked.id, "public")[0] == 1
+    assert privacy.is_private(label_of(ws, "memo"))
+
+
+def test_round_22_details(
+    ws: Workspace,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A name that is set up counts before its first record.
+    east = tmp_path / "engineering-east"
+    east.mkdir()
+    assert cli(capsys, ws, "watch", "add", str(east), "--public")[0] == 0
+    page = str(put(tmp_path, "README.md", "West.\n"))
+    code, _, err = cli(capsys, ws, "capture", page, "--channel", "engineering-west")
+    assert code == 2 and "would start the same" in err
+    # A research run inside a watched folder is said, not passed over.
+    make_project(east, name="run1")
+    ((_source, report),) = drop.scan_watched(wsp.load(ws.root), now=LATER)
+    assert any("a research run" in line for line in report.skipped)
+    # A linked file that marks itself private is kept private.
+    from brainkit import links
+
+    link = cast(
+        links.Link, SimpleNamespace(name="docs", origin="o", sensitivity="public")
+    )
+    links._capture(
+        ws, link, "offer.md", "offer.md", b"Strictly confidential.\n", "c", ""
+    )
+    assert privacy.is_private(label_of(ws, "offer.md"))
+    # Nothing visible is still an account; the privacy list is not shown.
+    bronze.normalize(wsp.load(ws.root))
+    code, _, err = cli(capsys, ws, "--max-sensitivity", "public", "sweep", "start")
+    assert code != 0 and "private note(s) are hidden from this reader" in err
+    repo = tmp_path / "skills"
+    repo.mkdir()
+    ws = configure(
+        wsp.load(ws.root),
+        f'[targets.skills]\nkind = "docs"\npath = "{repo}"\naudience = "public"\n',
+    )
+    monkeypatch.chdir(repo)
+    for argv in (("privacy",), ("watch",), ("sources",)):
+        code, out, err = run_cli(capsys, "--workspace", str(ws.root), *argv)
+        assert code == 2 and "--show-private" in err and not out

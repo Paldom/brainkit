@@ -1291,9 +1291,11 @@ def _moved_on(ws: Workspace, asked: questions.Question) -> bool:
         if bronze.record_slug(latest.channel, latest.external_id) != asked.subject:
             continue
         try:
-            # (A question is put just after its capture, and is dated to the
-            # second: that second counts as before it.)
-            limit = dt.datetime.fromisoformat(asked.asked_at) + dt.timedelta(seconds=1)
+            # (A question put by an older version is dated to the second:
+            # that second counts as before it.)
+            limit = dt.datetime.fromisoformat(asked.asked_at)
+            if not limit.microsecond:
+                limit += dt.timedelta(seconds=1)
             then = [
                 e
                 for e in item.revisions
@@ -1535,13 +1537,19 @@ def _alike(ws: Workspace, channel: str) -> list[str]:
     """Channels the brain holds records of whose ids start as ``channel``'s
     would (an id starts with ten letters of where a record came from)."""
     start = workspace._id_start(channel)
+    held = [
+        folder.name
+        for folder in (ws.raw.iterdir() if ws.raw.is_dir() else ())
+        if folder.is_dir() and any(folder.iterdir())
+    ]
+    # (And what is set up here, before its first record.)
+    named = [
+        name for table in ("watch", "sources", "links") for name in ws.table(table)
+    ]
     return [
-        held.name
-        for held in (ws.raw.iterdir() if ws.raw.is_dir() else ())
-        if held.is_dir()
-        and held.name != channel
-        and workspace._id_start(held.name) == start
-        and any(held.iterdir())
+        name
+        for name in dict.fromkeys([*held, *named])
+        if name != channel and workspace._id_start(name) == start
     ]
 
 

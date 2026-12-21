@@ -8,6 +8,27 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Known limits of 0.8.1
+
+These were found by review and are not fixed. They add to the known limits
+listed under 0.8.0.
+
+- From a mirror, in the folder of a public output, `ingest-notes` prints the
+  writer's report as it comes back: its `impact:` lines can name a private note
+  that was built on the page, and `ingest` prints the topic of a research run
+  also when the run is private. On the writer itself both are counted, not
+  named.
+- `brainkit config` prints the whole profile, with its private terms, private
+  paths and the use notes of sources, also in the folder of a public output.
+  Scripts read it there, so it is not refused; `privacy`, `sources` and `watch`
+  are.
+- When a replaced writer steps aside, a deletion at the source that only it saw
+  is said again to the new writer. This path has no test of its own.
+- A privacy question is about an item, not about one revision of it. An answer
+  is refused when the item was captured again after the question was asked;
+  until the writer has heard of a question a mirror put, the answer waits for a
+  sync.
+
 ## [0.8.1] - 2026-12-21
 
 Fixes found by reviewing 0.8.0 after its release. Nothing new to learn.

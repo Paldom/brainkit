@@ -808,7 +808,14 @@ def _sweep(
                 raise sweep.SweepError("a branch or --query, not both")
             items, scope, unseen = _sweep_items(args, brain_dir, ws)
             if not items:
-                raise sweep.SweepError(f"nothing to read in {scope}")
+                raise sweep.SweepError(
+                    f"nothing to read in {scope}"
+                    + (
+                        f": {unseen} private note(s) are hidden from this reader"
+                        if unseen
+                        else ""
+                    )
+                )
             begun = sweep.start(
                 local, items, scope=scope, depth=args.depth, out_of_scope=unseen
             )
@@ -1002,7 +1009,9 @@ def _dispatch(args: argparse.Namespace) -> int:
         or (args.command == "proposals" and args.action in ("list", "show"))
         or (args.command == "session" and args.action not in ("hooks", "capture"))
         # (Its list names the notes that stay private, and why.)
-        or (args.command == "privacy" and args.action == "research")
+        or (args.command == "privacy" and args.action in ("research", None))
+        # (Their lists show the use notes of sources and watched folders.)
+        or (args.command in ("sources", "watch") and not args.action)
         # (The list of what was forgotten names it.)
         or (args.command == "forget" and not args.refs)
         # (What another output has not absorbed yet: every title its own

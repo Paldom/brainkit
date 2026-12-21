@@ -957,6 +957,24 @@ def _send_again(ws: Workspace, kept: Path) -> tuple[int, list[str], int]:
                 for e in _observations(ws.raw / channel.name / item.name)
             }
             missing = [e for e in was if (e.sha256, e.captured_at) not in have]
+            gone_there = item / bronze.TOMBSTONE_FILENAME
+            live = ws.raw / channel.name / item.name
+            if (
+                was
+                and gone_there.is_file()
+                and live.is_dir()
+                and not (live / bronze.TOMBSTONE_FILENAME).is_file()
+                and bronze.record_slug(was[0].channel, was[0].external_id) not in gone
+            ):
+                # It saw the item go at its source, and the pull took that
+                # mark away: said again, or the record would be back.
+                with contextlib.suppress(OSError, ValueError):
+                    reason = str(
+                        json.loads(gone_there.read_text("utf-8")).get("reason")
+                    )
+                    bronze.request_tombstone(
+                        ws, was[0].channel, was[0].external_id, reason or "gone"
+                    )
             if not missing:
                 continue
             if bronze.record_slug(was[0].channel, was[0].external_id) in gone:

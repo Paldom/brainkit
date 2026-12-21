@@ -2606,6 +2606,7 @@ def _ingest_note_files(
                     # with no title takes its file's name.)
                     str(meta.get("title") or path.stem),
                     str(meta.get("description") or ""),
+                    str(meta.get("url") or ""),
                     body,
                 )
                 or privacy.under_private_path(owner, path)

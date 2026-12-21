@@ -382,6 +382,15 @@ def _capture(
     when: str,
 ) -> bool:
     """Keep one linked file; False when these exact bytes were already kept."""
+    from brainkit import privacy
+
+    level = link.sensitivity
+    if level == privacy.PUBLIC and privacy.marker(
+        privacy.readable(data.decode("utf-8", errors="replace"))
+    ):
+        # (As in a watched folder: a file that says "confidential" of itself
+        # is kept private, whatever the folder is.)
+        level = privacy.brain_default(ws) or privacy.PRIVATE
     _envelope, created = bronze.capture(
         ws,
         data,
@@ -392,7 +401,7 @@ def _capture(
         occurred=when,
         title=f"{link.name}: {relative}",
         link=f"{link.origin}#{relative}",
-        sensitivity=link.sensitivity,
+        sensitivity=level,
         scope_reason=f"linked from {link.origin}",
     )
     return created

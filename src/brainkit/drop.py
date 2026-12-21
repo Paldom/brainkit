@@ -513,7 +513,13 @@ def scan_watched(
         ask_about(ws, source)
         state = _state(ws, source)
         before = json.dumps(state, sort_keys=True)
-        for path in _walk(source.root)[0]:
+        found, packs = _walk(source.root)
+        for pack in packs:
+            report.skipped.append(
+                f"{pack.relative_to(source.root)}: a research run, which a watched "
+                "folder does not take (file it: brainkit ingest <folder>)"
+            )
+        for path in found:
             try:
                 outcome, said = _take_file(ws, source.root, path, state, moment, source)
             except (OSError, bronze.CaptureError) as e:

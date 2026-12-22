@@ -14,7 +14,8 @@ between machines:
     ├── eval/               # questions with known answers             (writer)
     ├── inbox/<machine>/    # what a machine captured, awaiting the writer
     ├── sessions/<machine>/ # agent session transcripts
-    ├── state/<machine>/    # job status, cursors, receipts
+    ├── state/<machine>/    # job status, cursors, receipts, the work log
+    ├── work/               # the work list and its overview (see brainkit.work)
     └── .brainkit/          # machine-local: local.toml, locks, caches
 
 Every path has exactly ONE machine that writes it. The *writer* (named in
@@ -85,6 +86,24 @@ UNTRACKED = (
     # The owner's own files, on this machine: what is taken from them is in raw/.
     DROP_DIRNAME,
 )
+# Nor are these: the work list and its overview, on every machine (the folder
+# may hold files of the project itself, so they are named one by one).
+UNTRACKED_FILES = ("work/todo.md", "work/NOW.md")
+# The line with which each of them says what it is.
+WORK_MARK = "^<!-- brainkit (list [0-9a-f]{8}:|overview -->)"
+
+
+def untracked_files(root: Path) -> list[str]:
+    """The work files as paths from the root, and what they are links to when
+    that is a file of the workspace too."""
+    out = list(UNTRACKED_FILES)
+    for name in UNTRACKED_FILES:
+        real, top = (root / name).resolve(), root.resolve()
+        if real != top / name and real.is_relative_to(top):
+            out.append(real.relative_to(top).as_posix())
+    return out
+
+
 # Record notes are verbatim private text rebuilt from ``raw/`` on demand, so
 # they stay out of Git too (relative to the bundle directory).
 UNTRACKED_IN_BUNDLE = ("notes/records",)
@@ -133,7 +152,7 @@ _LINK_NAME = _TARGET_NAME
 # A tool of an agent's connector, by the name the agent knows it under. Never
 # one of the agent's own tools (a shell, a file writer): a source is read.
 CONNECTOR_TOOL = re.compile(r"^mcp__[A-Za-z0-9_.-]+__[A-Za-z0-9_.-]+$")
-RESERVED_CHANNELS = ("research", "drop", "sessions", "statements")
+RESERVED_CHANNELS = ("research", "drop", "sessions", "statements", "threads")
 
 Config = dict[str, object]
 
@@ -1392,10 +1411,20 @@ def _escaped(match: re.Match[str]) -> str:
     return "\\" + match.group()
 
 
-def ignore_block(bundle: str = "brain", nested: Sequence[str] = ()) -> str:
+def ignore_block(
+    bundle: str = "brain",
+    nested: Sequence[str] = (),
+    files: Sequence[str] = UNTRACKED_FILES,
+) -> str:
     """The ``.gitignore`` lines that keep bronze, verbatim records, machine
     state and the repositories nested in the workspace out of its Git."""
     lines = [f"/{name}/" for name in UNTRACKED]
+    for name in files:  # each, and the name it has while it is written
+        folder, _, last = _IGNORE_SPECIAL.sub(_escaped, name).rpartition("/")
+        lines += [
+            f"{folder and '/'}{folder}/{last}",
+            f"{folder and '/'}{folder}/.{last}.*",
+        ]
     lines += [f"/{bundle}/{name}/" for name in UNTRACKED_IN_BUNDLE]
     # A path is a name, not a pattern: "docs[v2]" must not be read as a glob.
     lines += [f"/{_IGNORE_SPECIAL.sub(_escaped, name)}/" for name in nested]
@@ -1407,7 +1436,7 @@ def write_ignore(root: Path, bundle: str = "brain", nested: Sequence[str] = ()) 
     """Create or refresh the generated block in ``<root>/.gitignore``."""
     path = root / ".gitignore"
     existing = path.read_text(encoding="utf-8") if path.is_file() else ""
-    block = ignore_block(bundle, nested)
+    block = ignore_block(bundle, nested, untracked_files(root))
     pattern = re.compile(
         rf"^{re.escape(_IGNORE_BEGIN)}$.*?^{re.escape(_IGNORE_END)}$\n?",
         re.MULTILINE | re.DOTALL,

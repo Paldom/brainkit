@@ -57,6 +57,7 @@ PRIVATE_CHANNELS = frozenset(
     {
         "sessions",
         "statements",
+        "threads",
         "slack",
         "email",
         "mail",
@@ -74,7 +75,10 @@ OLD_SETUP_DEFAULT = "restricted"
 
 # A text that marks itself. Each is a phrase people write ON a document, not a
 # word a document may be about ("confidential computing" is not one).
+# The work list and its overview say what they are, wherever a copy ends up.
+_WORK = re.compile(r"<!-- brainkit (?:list|overview)\b")
 _MARKERS = (
+    _WORK,
     re.compile(r"\bCONFIDENTIAL\b"),
     re.compile(
         r"\b(?:strictly|highly|private and|company|commercial in) confidential\b", re.I
@@ -265,6 +269,23 @@ def under_private_path(ws: Workspace, path: Path | None) -> str:
     return ""
 
 
+def brainkits_own(path: Path) -> bool:
+    """Whether ``path`` is one of the files brainkit keeps for itself in a
+    workspace: logs, sessions, originals, records. What is private in a brain
+    is in there in plain text."""
+    try:
+        where = path.expanduser().resolve()
+    except OSError:
+        return False
+    root = workspace.find_root(where.parent)
+    if root is None:
+        return False
+    top, *below = where.relative_to(root.resolve()).parts
+    if top in workspace.UNTRACKED:
+        return top != workspace.DROP_DIRNAME
+    return "/".join(below[:2]) in workspace.UNTRACKED_IN_BUNDLE
+
+
 def source_rule(entry: Mapping[str, object] | None) -> tuple[str, str]:
     """What a source's own table says about everything that comes from it:
     (``"public"``, ``"private"`` or ``""`` for not said yet, its use note). An
@@ -296,6 +317,10 @@ def decide(
     asked, use = source_rule(source)
     whole = brain_default(ws)
     private = whole or PRIVATE
+    if _WORK.search(text):
+        return Decision(private, "it is a copy of the work list or its overview")
+    if path is not None and brainkits_own(path):
+        return Decision(private, "it is a file of brainkit's own, not a document")
     private_channels = {*PRIVATE_CHANNELS, *_strings(ws, "channels")}
     told_public = source is not None and asked == PUBLIC
     if (channel in private_channels and not told_public) or (

@@ -9,6 +9,7 @@ either, brainkit uses the workspace at or above the current directory, then
 - [Add and maintain a bundle](#add-and-maintain-a-bundle)
 - [Workspace: set up and take in](#workspace-set-up-and-take-in)
 - [Privacy, questions and gold](#privacy-questions-and-gold)
+- [Work](#work)
 - [Machines, sync and jobs](#machines-sync-and-jobs)
 - [Agent jobs and proposals](#agent-jobs-and-proposals)
 - [Targets, research and the daily round](#targets-research-and-the-daily-round)
@@ -99,6 +100,27 @@ Guide: [workspace.md](workspace.md).
 | `answer ID WORD`                      | Record the owner's answer to a question and carry it out                                                                                                                                                   |
 | `gold`                                | List what is gold                                                                                                                                                                                          |
 | `gold ID`                             | Declare a captured original gold, on the owner's word. `--undo` takes it back; `--replaces OLD` writes down that it takes the place of an older original, which is kept, labelled replaced and ranked last |
+
+## Work
+
+What each of these means: [Work: what is open](workspace.md#work-what-is-open).
+`THREAD` is a thread's id or heading. `--owner` says that a change is on the
+owner's word, not the agent's.
+
+| Command                                          | What it does                                                                                                                                 |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `work`                                           | The overview: what waits for the owner, what is open and where it stands, what was finished lately                                           |
+| `work show THREAD`                               | One thread with its history, questions and sessions                                                                                          |
+| `work open TITLE`                                | Open a thread, or take a finished one up again (`--next`, `--target NAME`)                                                                   |
+| `work add THREAD TEXT` / `work inbox TEXT`       | Add a line to tick; add a loose line                                                                                                         |
+| `work tick THREAD TEXT`                          | Tick a line, named by its words or a part of them                                                                                            |
+| `work next THREAD TEXT`                          | Set the next step                                                                                                                            |
+| `work note THREAD [TEXT]`                        | Write down what was `--decided`, `--rejected`, `--verified`                                                                                  |
+| `work ask THREAD TEXT --if-unanswered TEXT`      | Put a question that holds the thread. `--covers FILE` ties the answer to that file as it is now; `--instead ID` replaces an earlier question |
+| `work answer ID TEXT` / `work withdraw ID WHY`   | Record the owner's answer; take a question back                                                                                              |
+| `work take ID`                                   | Use an answer, once, before acting on it                                                                                                     |
+| `work done THREAD --verified TEXT`               | Finish a thread with nothing left open: it is filed as a private record and leaves the list                                                  |
+| `work rename THREAD TITLE` / `work same NEW OLD` | Another heading; a new heading is an older thread                                                                                            |
 
 ## Machines, sync and jobs
 

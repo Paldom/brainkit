@@ -998,10 +998,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         args.command == "gold" and not args.ref
     )
     # (What names or quotes private material whatever the ceiling: sessions,
-    # statements, and the questions and the brief, which say what a private
-    # file is called and why it is private.)
+    # statements, the work list, and the questions and the brief, which say
+    # what a private file is called and why it is private.)
     private_only = (
-        args.command in ("statements", "questions", "brief")
+        args.command in ("statements", "questions", "brief", "work")
         # (A finding names the note it is about, and may quote it; a check
         # of the public part alone would call a link to a private note dead.)
         or args.command in ("lint", "eval")

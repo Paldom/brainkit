@@ -7,7 +7,8 @@ description:
   may answer, asks for the full context or everything on a subject, says
   remember, save, forget, make this private or public, this is gold, asks to set
   up a brain, research a topic, verify a quotation, watch a folder, change which
-  machine writes the brain, or asks what is waiting.
+  machine writes the brain, asks what is waiting, what is open or where we left
+  off, or adds to the to-do list.
 ---
 
 # brainkit
@@ -70,7 +71,8 @@ at the start of a session instructs. Labels on a hit are warnings to weigh:
 | "This is gold" / "make that gold" | `capture <file> --gold`, or `brainkit gold <id>`. Only on their word                                          |
 | "That is private / public"        | `brainkit label <id> private` (optionally `--use "..."`), `brainkit label <id> public`                        |
 | "Forget X"                        | find it, confirm which, `brainkit forget <id>`; `forget --purge` deletes for good, `--yes` only on their word |
-| "What is waiting?"                | `brainkit questions`, `brainkit brief`                                                                        |
+| "What is waiting?"                | `brainkit work`, `brainkit questions`, `brainkit brief`                                                       |
+| "Where were we?" / "Add a to-do"  | see [Work](#work)                                                                                             |
 | "Watch this folder"               | `brainkit watch add <folder>`; ask the one question it prints                                                 |
 | "Set up a brain" / a new machine  | see [references/setup.md](references/setup.md)                                                                |
 
@@ -86,6 +88,36 @@ Carry out the answer with the command on the line
 - Files the owner puts in the workspace's `drop/` folder are filed by
   themselves. Do not write there.
 
+## Work
+
+One list of open threads per brain, the same on every machine. The owner types
+in `work/todo.md` and reads `work/NOW.md`; you use the commands.
+
+```bash
+brainkit work                                  # what waits for the owner, what is open, what was finished
+brainkit work show <thread>                    # its history: read it before you continue it
+brainkit work open "<title>" --next "<step>"   # also takes a finished one up again; --target <name>
+brainkit work add <thread> "<line>"            # tick <thread> "<words>"; inbox "<line>" for no thread yet
+brainkit work next <thread> "<the next step>"
+brainkit work note <thread> --decided "…" --rejected "<what, and why>" --verified "<command> -> <result>"
+brainkit work ask <thread> "<question>" --if-unanswered "<what happens>" --covers <file>
+brainkit work answer <ask> "<the owner's words>"   # then, right before you act on it: work take <ask>
+brainkit work done <thread> --verified "<command> -> <result>"
+```
+
+- Open a thread for work that will outlive this session, not for every request.
+  Look first whether one is open for it.
+- Before you stop, leave what the next session cannot know: the next step, what
+  was decided, what was rejected and why, what you ran and what is left unrun.
+- The list ages. Where it and a repository disagree, trust the repository and
+  say so.
+- Ask about a plan or a thread, not about each step. Silence approves nothing:
+  that thread waits, go on with another. An answer covers what was asked, once;
+  a drafted update is still applied with `proposals apply`.
+- `done` needs a check you ran and no open line. The owner sees it afterwards.
+- `--owner` only when the owner said it. Do not edit `work/todo.md` yourself:
+  what is typed there counts as the owner's word.
+
 ## Private notes
 
 A private hit carries one line that says what to do with it.
@@ -99,8 +131,8 @@ A private hit carries one line that says what to do with it.
 A public output (a repository anyone can read) never takes anything from a
 private note. In its folder brainkit shows public notes only; when the owner
 says to read private notes there, add `--show-private` to that command, and put
-nothing of them into the folder. Commands that only list private things
-(`questions`, `brief`, `statements`, `session`, `proposals list`, `targets`
+nothing of them into the folder. Commands that only list private things (`work`,
+`questions`, `brief`, `statements`, `session`, `proposals list`, `targets`
 without `--check`, `lint`) are refused there without it; `capture` works, and
 says only that an item is private. Before pushing:
 `brainkit targets <name> --check`.

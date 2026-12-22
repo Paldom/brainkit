@@ -1017,6 +1017,7 @@ def test_a_sync_that_did_not_happen_does_not_settle_what_is_owed(
         monkeypatch.setattr(sync, "sync", lambda _ws, report=report: report)
         fresh = SimpleNamespace(is_writer=writer)
         monkeypatch.setattr(sync, "fresh", lambda _ws, fresh=fresh: fresh)
+        monkeypatch.setattr(wscli, "_work_round", lambda _ws: "")
         main(["--workspace", str(ws.root), "sync"])
         assert len(calls) == expected, (skipped, pulled, writer)
     capsys.readouterr()

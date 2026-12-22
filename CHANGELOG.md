@@ -8,6 +8,11 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-23
+
+One list of what is open, the same on every machine; and where two sources
+disagree, the newer one counts.
+
 ### Added
 
 - **A work list.** `work/todo.md` holds the open threads of a project: a
@@ -47,8 +52,12 @@ and this project adheres to
 
 - In the folder of a public output, `ingest-notes` from a mirror counts the
   notes built on a page instead of naming them, `ingest` does not say what a
-  research run was about, and `config` leaves out the private terms and paths
-  and the use notes.
+  research run was about, `config` leaves out what is private in the profile,
+  and the session start does not name a channel you made private.
+- `--show-private` counts for what an `answer` carries out too.
+- `forget --purge` of a web page also deletes its earlier copies.
+- `context --budget` shows the date and the warning labels of each note.
+- A date still to come, or one that is none, is not the newest content.
 
 ### Known limits
 
@@ -1000,7 +1009,8 @@ frontmatter and regenerate the indexes.
 - Full toolchain: uv packaging, ruff, strict mypy, pytest with branch coverage,
   pre-commit, CI quality gate, and release automation.
 
-[unreleased]: https://github.com/Paldom/brainkit/compare/v0.8.1...HEAD
+[unreleased]: https://github.com/Paldom/brainkit/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/Paldom/brainkit/releases/tag/v0.9.0
 [0.8.1]: https://github.com/Paldom/brainkit/releases/tag/v0.8.1
 [0.8.0]: https://github.com/Paldom/brainkit/releases/tag/v0.8.0
 [0.7.0]: https://github.com/Paldom/brainkit/releases/tag/v0.7.0

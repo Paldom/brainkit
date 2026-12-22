@@ -165,8 +165,8 @@ pointer, in the skill, over MCP and in the prompt of every target update.
   target it writes the new fact in place of the old. When it cannot tell which
   is newer, or whether to trust it, it gives both and asks.
 - **Originals are never changed.** What was true before stays readable.
-- **Gold stands until the owner replaces it.** Of two gold items that disagree
-  the newer one counts.
+- **Gold stands until the owner replaces it.** Of two gold items that disagree,
+  the one declared gold later counts.
 
 brainkit has no model, so it does not decide by itself that two texts contradict
 each other. What it does by rule:
@@ -176,8 +176,9 @@ each other. What it does by rule:
   [decision 010](eval/decisions/010-newer-first.md));
 - a search says how old its oldest hit is when the hits are from different days;
 - a web page fetched again by a later research run replaces the earlier copy,
-  which is kept. A copy that lost more than 30% of the text does not: that is
-  usually a consent wall or half a page;
+  which is kept: `verify` says when a quotation is from it. A copy that lost
+  more than 30% of the text does not: that is usually a consent wall or half a
+  page;
 - a captured item that changes shows its latest version, and keeps the others.
 
 `RULES.md` can say otherwise for one brain. A brain set up before 0.9 still has

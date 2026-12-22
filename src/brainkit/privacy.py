@@ -269,6 +269,11 @@ def under_private_path(ws: Workspace, path: Path | None) -> str:
     return ""
 
 
+def private_channels(ws: Workspace) -> set[str]:
+    """The channels whose items are private: brainkit's own, and the owner's."""
+    return {*PRIVATE_CHANNELS, *_strings(ws, "channels")}
+
+
 def brainkits_own(path: Path) -> bool:
     """Whether ``path`` is one of the files brainkit keeps for itself in a
     workspace: logs, sessions, originals, records. What is private in a brain
@@ -280,7 +285,10 @@ def brainkits_own(path: Path) -> bool:
     root = workspace.find_root(where.parent)
     if root is None:
         return False
-    top, *below = where.relative_to(root.resolve()).parts
+    inside = where.relative_to(root.resolve())
+    if inside.as_posix() in workspace.untracked_files(root):
+        return True
+    top, *below = inside.parts
     if top in workspace.UNTRACKED:
         return top != workspace.DROP_DIRNAME
     return "/".join(below[:2]) in workspace.UNTRACKED_IN_BUNDLE
@@ -321,11 +329,9 @@ def decide(
         return Decision(private, "it is a copy of the work list or its overview")
     if path is not None and brainkits_own(path):
         return Decision(private, "it is a file of brainkit's own, not a document")
-    private_channels = {*PRIVATE_CHANNELS, *_strings(ws, "channels")}
+    kept_private = private_channels(ws)
     told_public = source is not None and asked == PUBLIC
-    if (channel in private_channels and not told_public) or (
-        connector and asked != PUBLIC
-    ):
+    if (channel in kept_private and not told_public) or (connector and asked != PUBLIC):
         why = (
             "it came through a connector" if connector else f"it came through {channel}"
         )

@@ -33,6 +33,7 @@ from brainkit.brain import (
     RECORDS_DIRNAME,
     RESERVED_FILENAMES,
     SENSITIVITIES,
+    SOURCES_DIRNAME,
     TOPICS_DIRNAME,
     _alias_map,
     _atomic_write,
@@ -331,6 +332,10 @@ def _originals(ws: Workspace, path: Path, meta: Mapping[str, str]) -> list[Path]
             return []  # another topic note is still built from that run
         pack = ws.raw / bronze.RESEARCH_CHANNEL / project
         return [pack] if project not in (".", "..") and pack.is_dir() else []
+    if kind == "source" and level == notes / SOURCES_DIRNAME:
+        # The copies of the page that were replaced since.
+        held = level / ".captures" / path.stem
+        return [held] if held.is_dir() else []
     return []
 
 

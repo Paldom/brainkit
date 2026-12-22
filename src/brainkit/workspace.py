@@ -89,8 +89,9 @@ UNTRACKED = (
 # Nor are these: the work list and its overview, on every machine (the folder
 # may hold files of the project itself, so they are named one by one).
 UNTRACKED_FILES = ("work/todo.md", "work/NOW.md")
-# The line with which each of them says what it is.
-WORK_MARK = "^<!-- brainkit (list [0-9a-f]{8}:|overview -->)"
+# With what each of them, and each published copy, says what it is (wherever it
+# stands in a line: a copy may be quoted or indented).
+WORK_MARK = "<!-- brainkit (list ([0-9a-f]{8}:|-->)|overview -->)"
 
 
 def untracked_files(root: Path) -> list[str]:
@@ -1346,10 +1347,11 @@ _RULE_KEEP_BOTH = """\
 _RULE_NEWER_WINS = """\
 - When sources disagree, the newer one counts if it can be trusted (the owner's
   words, an original they kept, a first-hand source), by the date of what it
-  says. Write what holds now in place of the old, and keep one dated line of
-  what it replaced. Originals are never changed.
-- When you cannot tell which is newer, or whether to trust it, keep both
-  statements, date them and ask the owner.
+  says. Write what holds now in place of the old; a page of this brain keeps one
+  dated line of what it replaced. Originals are never changed, and gold stands
+  until the owner replaces it.
+- When you cannot tell which is newer, or whether to trust it, ask the owner. A
+  page keeps both statements, dated, until then; a target stays as it is.
 """
 
 _RULES_TEMPLATE = """\

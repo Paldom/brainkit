@@ -117,6 +117,12 @@ last updated (`changed_notes`; `changed_total` counts all of them) and
 - The owner's edits are the truth. `owner-edits.diff`, when it is there,
   shows how they changed what the last update wrote: keep their version, work
   out what they preferred, and write the same way.
+- Where notes disagree, or the target says what a newer note no longer does,
+  the newer one counts if it can be trusted: the owner's words, an original
+  they kept, a first-hand source, by the date of what it says. Write what holds
+  now in place of the old, and name the change in the summary. When you cannot
+  tell which is newer, or whether to trust it, leave the text as it is and say
+  so there.
 - When the target needs something the notes do not hold, say that it is not
   yet known, or leave it out. Never fill a gap with a guess.
 

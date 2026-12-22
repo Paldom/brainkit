@@ -1322,6 +1322,27 @@ def _as_list(value: object) -> list[str]:
     return _read_list(value) if isinstance(value, str) else []
 
 
+_RUN_STAMP = re.compile(r"\d{8}_\d{6}")
+
+
+def _wins(
+    body: str, project: str, held: str, held_from: object, *, authored: bool
+) -> bool:
+    """Whether a capture of a page replaces the one that is ``held``.
+
+    Of two captures by dated research runs the later one does: the page
+    changed. Unless it lost more than a rewrite may lose: then it is a
+    consent wall or half a page, not news. Of any other two the fuller one."""
+    if authored or body == held:
+        return len(body) > len(held)
+    now, then = _RUN_STAMP.match(project), _RUN_STAMP.match(str(held_from or ""))
+    if now and then and now[0] != then[0]:
+        later, earlier = (body, held) if now[0] > then[0] else (held, body)
+        if len(later) >= (1 - _MAX_SHRINK) * len(earlier):
+            return later is body
+    return len(body) > len(held)
+
+
 def _merge_source(
     note_path: Path,
     body: str,
@@ -1340,8 +1361,8 @@ def _merge_source(
     five-line note for a known URL overwrite a 3.5 KB archive and erase its
     digest and attribution.
 
-    Rules: the fuller capture wins (deterministic, independent of ingest
-    order) unless ``force``; the winning capture brings its attribution with
+    Rules: the later capture wins, or the fuller one (:func:`_wins`;
+    whatever order they arrive in) unless ``force``; the winning capture brings its attribution with
     it as a unit (``content_from`` plus :data:`_CAPTURE_FIELDS`); provenance —
     topics, projects, providers, tags — always merges, whichever body won.
 
@@ -1355,7 +1376,17 @@ def _merge_source(
         text = note_path.read_text(encoding="utf-8")
         existing = _typed_meta(text)
         existing_body = parse_note(text).body.strip()
-    keep_incoming = force or not existing or len(body) > len(existing_body)
+    keep_incoming = (
+        force
+        or not existing
+        or _wins(
+            body,
+            project,
+            existing_body,
+            existing.get("content_from"),
+            authored=authored,
+        )
+    )
     if keep_incoming and existing_body and body != existing_body:
         # The replaced capture is kept, not lost: a citation, a quote check
         # or a derived note's pinned digest may still point at it.
@@ -1683,7 +1714,7 @@ def _ingest_project(
         ledger.add(project_name, url, digest)
         source_notes.append(note_path)
         # THIS material's title, not the merged note's: the note keeps the
-        # fuller archive's title, which a sibling sub-project may have set.
+        # winning archive's title, which a sibling sub-project may have set.
         citations.append((note_path, note.meta.get("title") or url))
     ledger.flush()
 
@@ -3668,6 +3699,19 @@ def _recency_rank(date_text: object) -> float:
         return float("inf")
 
 
+def _trusted_day(note: Note) -> int:
+    """The day a note's content is from (an ordinal), when the note can be
+    trusted to replace what is older; 0 when it is undated or cannot. What a
+    summary says is as old as its sources, whatever its own date."""
+    if note.meta.get("source_type") == "social" or _derived_unverified(note):
+        return 0
+    rank = _recency_rank(note.meta.get("published", ""))
+    day = int(-rank) if math.isfinite(rank) else 0
+    # (A date still to come, of a planned meeting or a wrong one, is not when
+    # anything was said, and would make everything else look old.)
+    return day if day <= dt.date.today().toordinal() else 0
+
+
 def _own_body(note: Note) -> str:
     """A note's own prose, minus the link appendix brainkit generates.
 
@@ -4060,6 +4104,12 @@ _WITHDRAWN = frozenset({"tombstoned"})
 # A note superseded by another still ranks — history questions need it — but
 # below what replaced it.
 _SUPERSEDED_FACTOR = 0.5
+# The newer of two notes that fit a question about equally well comes first
+# when it can be trusted: the newest match gains this share of its score, and
+# the gain halves with every so many days a note is older. Small on purpose: a
+# note about something else must not win by its date.
+_NEWER_BOOST = 0.1
+_NEWER_HALVES = 90
 
 
 def search(
@@ -4184,16 +4234,22 @@ def _ranked(
     ):
         return []  # nothing in the brain covers enough of what was asked
 
-    scored: list[_Scored] = []
+    kept: list[tuple[_Row, float]] = []
     for slug, score in final.items():
-        row = rows[slug]
-        doc = row.doc
+        doc = rows[slug].doc
         if kind and doc.kind != kind:
             continue
         if doc.note.meta.get("status") in _NOT_YET | _WITHDRAWN and not include_drafts:
             continue  # a draft or proposal is not knowledge yet
         if cutoff is not None and _dated_after(doc.note, cutoff):
             continue  # what the brain knew as of then
+        kept.append((rows[slug], score))
+    # (Of what is shown: a note left out makes nothing else look old.)
+    newest = max((_trusted_day(row.doc.note) for row, _score in kept), default=0)
+
+    scored: list[_Scored] = []
+    for row, score in kept:
+        doc = row.doc
         # A run whose synthesis failed upstream is navigation, not synthesis:
         # it gets no level preference over the evidence beneath it.
         # A note distilled by an agent and not yet verified by a human gets
@@ -4208,6 +4264,9 @@ def _ranked(
         score *= prior
         if doc.note.meta.get("superseded_by"):
             score *= _SUPERSEDED_FACTOR
+        if day := _trusted_day(doc.note):
+            # Of two notes that fit about equally well, the newer one first.
+            score *= 1 + _NEWER_BOOST * 0.5 ** ((newest - day) / _NEWER_HALVES)
         # Ties break on how much of the query was matched, then on level, then
         # on the CONTENT date (never ingest time — an undated note must not
         # borrow freshness from when it happened to be imported), then path.
@@ -5089,6 +5148,8 @@ class Coverage:
     # Hit counts per lifecycle/trust label ("superseded", "derived", ...).
     flagged: dict[str, int] = field(default_factory=dict)
     query: str = ""
+    # The date of the oldest dated hit (``newest``: of the newest).
+    oldest: str = ""
     # Hits that are captured project records (not research).
     records: int = 0
     # The brain holds captured records: it is a project's, not only research.
@@ -5139,6 +5200,11 @@ class Coverage:
             if self.newest
             else "no matching note carries a publication date"
         )
+        if self.oldest != self.newest:
+            out.append(
+                f"the oldest is from {self.oldest}: where two disagree, the newer "
+                "one counts if it can be trusted; say what it replaced"
+            )
         if len(self.runs) == 1 and not self.records:
             out.append(f"every hit comes from one research run ({self.runs[0]})")
         elif self.runs or not self.records:
@@ -5515,6 +5581,7 @@ def coverage_of(
     return Coverage(
         unmatched_terms=unmatched,
         newest=dates[0] if dates else "",
+        oldest=dates[-1] if dates else "",
         runs=runs,
         social=sum(1 for hit in hits if hit.source_type == "social"),
         total=len(hits),

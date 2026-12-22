@@ -26,6 +26,15 @@ and this project adheres to
 
 ### Changed
 
+- **Where two notes disagree, the newer one counts if it can be trusted.** Until
+  now agents were told to keep both and flag it. They now answer with the newer
+  and say what it replaced, and write it over the old in pages and targets.
+  Originals are never changed, and gold stands until you replace it. A search
+  puts the newer of two about equally good hits first; a web page fetched again
+  by a later research run replaces the earlier copy, which is kept. See
+  [When two notes disagree](docs/concepts.md#when-two-notes-disagree).
+  - Your existing `RULES.md` still holds the old sentence. Running
+    `brainkit setup` again replaces it where you never edited it.
 - The generated `.gitignore` block also names `work/todo.md` and `work/NOW.md`.
 - `threads` is a reserved channel: a link or a source cannot be called that.
 - **What brainkit keeps for itself is private when it is captured or linked**:
@@ -34,20 +43,17 @@ and this project adheres to
 - In the folder of a public output, the session start no longer counts what
   arrived in private channels.
 
-### Known limits of 0.8.1
+### Fixed
 
-These were found by review and are not fixed. They add to the known limits
-listed under 0.8.0.
+- In the folder of a public output, `ingest-notes` from a mirror counts the
+  notes built on a page instead of naming them, `ingest` does not say what a
+  research run was about, and `config` leaves out the private terms and paths
+  and the use notes.
 
-- From a mirror, in the folder of a public output, `ingest-notes` prints the
-  writer's report as it comes back: its `impact:` lines can name a private note
-  that was built on the page, and `ingest` prints the topic of a research run
-  also when the run is private. On the writer itself both are counted, not
-  named.
-- `brainkit config` prints the whole profile, with its private terms, private
-  paths and the use notes of sources, also in the folder of a public output.
-  Scripts read it there, so it is not refused; `privacy`, `sources` and `watch`
-  are.
+### Known limits
+
+They add to those listed under 0.8.0.
+
 - When a replaced writer steps aside, a deletion at the source that only it saw
   is said again to the new writer. This path has no test of its own.
 - A privacy question is about an item, not about one revision of it. An answer

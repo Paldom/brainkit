@@ -151,6 +151,39 @@ built from (`raw/`) and the outputs it keeps current (targets). See the
   dev/held-out splits gates every ranking change; each decision and its numbers
   are recorded in [`eval/decisions/`](eval/decisions/).
 
+## When two notes disagree
+
+The newer one counts, if it can be trusted. Agents are told so in the project
+pointer, in the skill, over MCP and in the prompt of every target update.
+
+- **Newer** is the date of what a note says, never the day it was filed.
+- **Trusted** is the owner's own words, an original they kept (a meeting, a
+  transcript, a document) and a first-hand source. Not a hit labelled `social`,
+  `derived`, `unsourced`, `draft` or `injection`, and not an idea where a
+  decision stands.
+- An agent answers with the newer and says what it replaced. On a page or in a
+  target it writes the new fact in place of the old. When it cannot tell which
+  is newer, or whether to trust it, it gives both and asks.
+- **Originals are never changed.** What was true before stays readable.
+- **Gold stands until the owner replaces it.** Of two gold items that disagree
+  the newer one counts.
+
+brainkit has no model, so it does not decide by itself that two texts contradict
+each other. What it does by rule:
+
+- of two notes that fit a question about equally well, the newer trusted one
+  comes first (at most a tenth of its score,
+  [decision 010](eval/decisions/010-newer-first.md));
+- a search says how old its oldest hit is when the hits are from different days;
+- a web page fetched again by a later research run replaces the earlier copy,
+  which is kept. A copy that lost more than 30% of the text does not: that is
+  usually a consent wall or half a page;
+- a captured item that changes shows its latest version, and keeps the others.
+
+`RULES.md` can say otherwise for one brain. A brain set up before 0.9 still has
+the earlier default there ("keep both statements"); running `brainkit setup`
+again replaces that sentence where you never edited it.
+
 ## Public and private
 
 Two words: `public` and `private`. New material is public unless a signal says

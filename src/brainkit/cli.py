@@ -587,11 +587,17 @@ def _pointer_snippet(brain: str) -> str:
         "\n" + wscli.finding(f'brainkit --brain "{brain}"') + "\n"
         f"{wscli.PRIVATE_NOTES}"
         "\n"
+        f"{wscli.NEWER_WINS}"
+        "\n"
         f"{wscli.DATA_NOT_INSTRUCTIONS}"
         "Write back only via `brainkit ingest-notes` with `derived_from`\n"
         "provenance.\n"
         f"{_POINTER_END}\n"
     )
+
+
+def _impact_count(count: int) -> str:
+    return f"  impact: {count} line(s); --show-private"
 
 
 def _of_sub(args: argparse.Namespace, hits: list[SearchHit]) -> list[SearchHit]:
@@ -1092,7 +1098,8 @@ def _bundle_command(
         if report.queued:
             # A mirror: the pack went to this machine's inbox.
             print(
-                f"Queued {report.topic!r} for the writer -> {report.topic_note} "
+                f"Queued {'the run' if getattr(args, 'in_public_output', False) else repr(report.topic)} "
+                f"for the writer -> {report.topic_note} "
                 "(run `brainkit sync` to send it)"
             )
             return 0
@@ -1158,6 +1165,13 @@ def _bundle_command(
                 expect_digest=args.expect_digest or "",
                 force=args.force,
             )
+            if args.in_public_output:
+                # (The writer does not know where this was typed.)
+                said = output.splitlines()
+                kept = [one for one in said if not one.startswith("  impact: ")]
+                if len(kept) < len(said):
+                    kept.append(_impact_count(len(said) - len(kept)))
+                output = "\n".join(kept)
             print(output.rstrip(), file=sys.stdout if code == 0 else sys.stderr)
             return code
         try:
@@ -1180,7 +1194,7 @@ def _bundle_command(
         if notes_report.impact and getattr(args, "in_public_output", False):
             # (Here the notes built on it are counted, not named: one of them
             # may be private.)
-            print(f"  impact: {len(notes_report.impact)} line(s); --show-private")
+            print(_impact_count(len(notes_report.impact)))
         else:
             for line in notes_report.impact:
                 # An update can stale what was built on it: say so, now.

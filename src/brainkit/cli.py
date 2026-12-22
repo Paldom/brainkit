@@ -1098,10 +1098,15 @@ def _bundle_command(
         if report.queued:
             # A mirror: the pack went to this machine's inbox.
             print(
-                f"Queued {'the run' if getattr(args, 'in_public_output', False) else repr(report.topic)} "
-                f"for the writer -> {report.topic_note} "
+                f"Queued {report.topic!r} for the writer -> {report.topic_note} "
                 "(run `brainkit sync` to send it)"
+                if not getattr(args, "in_public_output", False)
+                else "Queued the run for the writer (run `brainkit sync` to send it)"
             )
+            return 0
+        if getattr(args, "in_public_output", False):
+            # (What it was about may be private.)
+            print(f"Ingested the run -> {brain_dir}; --show-private says more")
             return 0
         _print_ingest_report(report, brain_dir, args.verbose)
         return 0
@@ -1445,7 +1450,8 @@ def _bundle_command(
             where = " > ".join(item["section"]) if item["section"] else "whole note"
             cite = item["url"] or item["id"]
             cite += f"; brain: {item['brain']}" if item.get("brain") else ""
-            print(f"## [{item['kind']}] {item['title']}  ({where}; {cite})")
+            dated = " · ".join([item["published"][:10] or "undated", *item["labels"]])
+            print(f"## [{item['kind']}] {item['title']}  ({dated}; {where}; {cite})")
             if item.get("handling"):
                 print(item["handling"])
             print(item["content"] + ("\n[…truncated]" if item["truncated"] else ""))
@@ -1568,6 +1574,11 @@ def _bundle_command(
             )
         else:
             print(f"NOT FOUND in {checked['id']}: do not present this as a quotation")
+            if checked.get("said_until"):
+                print(
+                    "an earlier copy of this page said so (replaced on "
+                    f"{checked['said_until']}): the page has changed since"
+                )
         return 0 if checked["found"] else 1
 
     if args.command == "read":

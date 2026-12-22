@@ -8,8 +8,10 @@ disagreement is the reader, who is shown the dates and told the rule.
 
 **Change.** Among the notes that match, the newest gains a tenth of its score
 (`_NEWER_BOOST = 0.1`), and the gain halves with every 90 days a note is older
-(`_NEWER_HALVES`). Undated notes, notes dated in the future, social sources and
-summaries nobody verified gain nothing.
+(`_NEWER_HALVES`). Undated notes, notes dated in the future, and notes with a
+warning label (`social`, `derived`, `injection` and the like) gain nothing. Only
+the 50 best matches are looked at: the labels are read from the whole text, and
+doing that for every match made a search over 4,000 notes 18 times slower.
 
 | boost   | dev MRR                 | held-out MRR            | Recall@5         |
 | ------- | ----------------------- | ----------------------- | ---------------- |

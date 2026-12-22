@@ -38,6 +38,7 @@ import contextlib
 import dataclasses
 import datetime as dt
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -1322,7 +1323,16 @@ def _as_list(value: object) -> list[str]:
     return _read_list(value) if isinstance(value, str) else []
 
 
-_RUN_STAMP = re.compile(r"\d{8}_\d{6}")
+def _run_at(project: object) -> str:
+    """When a research run was made, by its name; "" when that does not say, or
+    names no moment that has been."""
+    stamp = str(project or "")[:15]
+    try:
+        when = dt.datetime.strptime(stamp, "%Y%m%d_%H%M%S")
+    except ValueError:
+        return ""
+    # (Named in local time, wherever that was: a day's grace.)
+    return stamp if when <= dt.datetime.now() + dt.timedelta(days=1) else ""
 
 
 def _wins(
@@ -1333,13 +1343,11 @@ def _wins(
     Of two captures by dated research runs the later one does: the page
     changed. Unless it lost more than a rewrite may lose: then it is a
     consent wall or half a page, not news. Of any other two the fuller one."""
-    if authored or body == held:
-        return len(body) > len(held)
-    now, then = _RUN_STAMP.match(project), _RUN_STAMP.match(str(held_from or ""))
-    if now and then and now[0] != then[0]:
-        later, earlier = (body, held) if now[0] > then[0] else (held, body)
+    now, then = _run_at(project), _run_at(held_from)
+    if now and then and now != then and not authored:
+        later, earlier = (body, held) if now > then else (held, body)
         if len(later) >= (1 - _MAX_SHRINK) * len(earlier):
-            return later is body
+            return now > then
     return len(body) > len(held)
 
 
@@ -1361,8 +1369,8 @@ def _merge_source(
     five-line note for a known URL overwrite a 3.5 KB archive and erase its
     digest and attribution.
 
-    Rules: the later capture wins, or the fuller one (:func:`_wins`;
-    whatever order they arrive in) unless ``force``; the winning capture brings its attribution with
+    Rules: the later capture wins, or the fuller one (:func:`_wins`), unless
+    ``force``; the winning capture brings its attribution with
     it as a unit (``content_from`` plus :data:`_CAPTURE_FIELDS`); provenance —
     topics, projects, providers, tags — always merges, whichever body won.
 
@@ -1391,6 +1399,9 @@ def _merge_source(
         # The replaced capture is kept, not lost: a citation, a quote check
         # or a derived note's pinned digest may still point at it.
         _keep_capture(note_path, existing_body, existing)
+    if not keep_incoming and len(body) > len(existing_body):
+        # (It lost by its date alone: nothing else holds that text.)
+        _keep_capture(note_path, body, incoming)
     if not keep_incoming:
         body = existing_body
     primary = incoming if keep_incoming else existing
@@ -3703,12 +3714,16 @@ def _trusted_day(note: Note) -> int:
     """The day a note's content is from (an ordinal), when the note can be
     trusted to replace what is older; 0 when it is undated or cannot. What a
     summary says is as old as its sources, whatever its own date."""
-    if note.meta.get("source_type") == "social" or _derived_unverified(note):
-        return 0
-    rank = _recency_rank(note.meta.get("published", ""))
+    day = _past_day(note.meta.get("published", ""))
+    return day if day and not _DISTRUSTED & set(_hit_labels(note)) else 0
+
+
+def _past_day(date_text: object) -> int:
+    """The ordinal of a date; 0 for none, a malformed one, and one still to
+    come: a planned meeting's is not when anything was said, and would make
+    everything else look old."""
+    rank = _recency_rank(date_text)
     day = int(-rank) if math.isfinite(rank) else 0
-    # (A date still to come, of a planned meeting or a wrong one, is not when
-    # anything was said, and would make everything else look old.)
     return day if day <= dt.date.today().toordinal() else 0
 
 
@@ -4099,6 +4114,21 @@ def _hit_labels(note: Note) -> tuple[str, ...]:
 
 
 _NOT_YET = frozenset({"draft", "proposal", "proposed"})
+# What a hit is labelled when it cannot replace what is older by being newer.
+_DISTRUSTED = frozenset(
+    {
+        "synthesis-failed",
+        "social",
+        "superseded",
+        "derived",
+        "unsourced",
+        "draft",
+        "tombstoned",
+        "injection",
+        "hidden-chars",
+        "hidden-markup",
+    }
+)
 # Gone upstream (deleted, or access lost): kept as history, not served.
 _WITHDRAWN = frozenset({"tombstoned"})
 # A note superseded by another still ranks — history questions need it — but
@@ -4110,6 +4140,7 @@ _SUPERSEDED_FACTOR = 0.5
 # note about something else must not win by its date.
 _NEWER_BOOST = 0.1
 _NEWER_HALVES = 90
+_NEWER_AMONG = 50
 
 
 def search(
@@ -4234,7 +4265,7 @@ def _ranked(
     ):
         return []  # nothing in the brain covers enough of what was asked
 
-    kept: list[tuple[_Row, float]] = []
+    kept: list[tuple[_Row, float, float]] = []
     for slug, score in final.items():
         doc = rows[slug].doc
         if kind and doc.kind != kind:
@@ -4243,13 +4274,6 @@ def _ranked(
             continue  # a draft or proposal is not knowledge yet
         if cutoff is not None and _dated_after(doc.note, cutoff):
             continue  # what the brain knew as of then
-        kept.append((rows[slug], score))
-    # (Of what is shown: a note left out makes nothing else look old.)
-    newest = max((_trusted_day(row.doc.note) for row, _score in kept), default=0)
-
-    scored: list[_Scored] = []
-    for row, score in kept:
-        doc = row.doc
         # A run whose synthesis failed upstream is navigation, not synthesis:
         # it gets no level preference over the evidence beneath it.
         # A note distilled by an agent and not yet verified by a human gets
@@ -4264,7 +4288,17 @@ def _ranked(
         score *= prior
         if doc.note.meta.get("superseded_by"):
             score *= _SUPERSEDED_FACTOR
-        if day := _trusted_day(doc.note):
+        kept.append((rows[slug], score, prior))
+
+    # How new the best of what is shown is. (Not of every match: whether a note
+    # can be trusted is read from its whole text.)
+    best = heapq.nlargest(_NEWER_AMONG, kept, key=lambda item: item[1])
+    days = {row.doc.slug: _trusted_day(row.doc.note) for row, _score, _prior in best}
+    newest = max(days.values(), default=0)
+    scored: list[_Scored] = []
+    for row, score, prior in kept:
+        doc = row.doc
+        if day := days.get(doc.slug, 0):
             # Of two notes that fit about equally well, the newer one first.
             score *= 1 + _NEWER_BOOST * 0.5 ** ((newest - day) / _NEWER_HALVES)
         # Ties break on how much of the query was matched, then on level, then
@@ -5573,7 +5607,9 @@ def coverage_of(
         for slug, place in matches.items()
         if (name, slug) not in shown
     )
-    dates = sorted((hit.published[:10] for hit in hits if hit.published), reverse=True)
+    dates = sorted(
+        (h.published[:10] for h in hits if _past_day(h.published)), reverse=True
+    )
     among = {run for hit in hits if hit.kind != "record" for run in hit.projects}
     # A boosted run's domain is the map over its sub-runs, not independent
     # research: when a sub-run is present, its parent does not count again.
@@ -6145,6 +6181,13 @@ def verify(brain_dir: Path, ref: str, quote: str) -> dict[str, object]:
         cursor += len(normed)
     joined = " ".join(pieces)
     at = joined.find(wanted) if wanted else -1
+    earlier = ""
+    if at < 0 and wanted:
+        # A page that was fetched again: did it say so before?
+        for kept in sorted((path.parent / ".captures" / path.stem).glob("*.md")):
+            held = parse_note(kept.read_text(encoding="utf-8"))
+            if wanted in trust._norm(held.body):
+                earlier = held.meta.get("replaced_at", "")[:10] or "?"
     hits = (
         [n for start, end, n in spans if start < at + len(wanted) and end > at]
         if at >= 0
@@ -6159,6 +6202,8 @@ def verify(brain_dir: Path, ref: str, quote: str) -> dict[str, object]:
         else str(path),
         "found": at >= 0,
         "lines": hits,
+        # (Until when a copy that was replaced said so.)
+        **({"said_until": earlier} if earlier else {}),
     }
 
 

@@ -806,7 +806,7 @@ def _gold_block(
     where = "" if own else f" (from {name}, the brain above)"
     lines = [f"GOLD{where}: what the owner declared. It always applies."]
     if len(rows) > 1:
-        lines[0] += " Where two disagree, the newer one."
+        lines[0] += " Where two disagree, the one declared later."
     for row in rows:
         new = " (new since your last session)" if since and row["stamp"] > since else ""
         head = f"- [{row['id']} · {row['at']}]{new} "
@@ -886,7 +886,7 @@ def now(ws: Workspace, *, mark: bool = True, public_output: str = "") -> str:
         since = ""
     new = bronze.arrivals(ws, since) if since else {}
     if public_output:
-        new = {k: n for k, n in new.items() if k not in privacy.PRIVATE_CHANNELS}
+        new = {k: n for k, n in new.items() if k not in privacy.private_channels(ws)}
     if new:
         lines.append(
             f"New since your last session here: {sum(new.values())} ({_counts(new)})."
@@ -1247,7 +1247,7 @@ def _ask_what_it_replaces(ws: Workspace, slug: str, flag: str) -> None:
         )
         _say(
             "     until answered: both are kept, and both are gold; where they "
-            "disagree, the newer one counts"
+            "disagree, the one declared later counts"
         )
         _say(f"     replace: {flag} gold {slug} --replaces {older}")
 
@@ -1362,7 +1362,8 @@ def _answer(args: argparse.Namespace, ws: Workspace) -> int:
     if todo:
         from brainkit import cli  # (cli imports this module)
 
-        code = cli.main(["--workspace", str(ws.root), *todo])
+        shown = ["--show-private"] if getattr(args, "show_private", False) else []
+        code = cli.main(["--workspace", str(ws.root), *shown, *todo])
         if code != 0:
             _warn(f"Error: {asked.id} stays open: that could not be done")
             return code
@@ -1632,28 +1633,31 @@ def _role(args: argparse.Namespace, ws: Workspace) -> int:
     return 0
 
 
-def _without_private(value: object) -> object:
-    """A profile, or a part of one, as it may be shown in the folder of a
-    public output: without the private terms and paths, and the use notes."""
+_HIDDEN = "(private: --show-private)"
+
+
+def _without_private(value: object, *where: str) -> object:
+    """A profile, or the part of it at ``where``, as it may be shown in the
+    folder of a public output: without what ``privacy``, ``sources``, ``watch``
+    and ``links`` list (refused there too), the terms an output must not hold,
+    and the use notes."""
+    top, last = (where[0], where[-1]) if where else ("", "")
+    if top in ("privacy", "sources", "watch", "links") or last in ("use", "forbid"):
+        return _HIDDEN
     if not isinstance(value, Mapping):
         return value
-    return {
-        key: "(private: --show-private)"
-        if key in ("privacy", "use")
-        else _without_private(held)
-        for key, held in value.items()
-    }
+    return {name: _without_private(held, *where, name) for name, held in value.items()}
 
 
 def _config(args: argparse.Namespace, ws: Workspace) -> int:
     if args.key:
         section, _, key = args.key.rpartition(".")
         value = ws.table(*section.split(".")).get(key) if section else None
-        if PUBLIC_OUTPUT and (section == "privacy" or key == "use"):
-            _warn(f"{args.key}: private; on the owner's word: --show-private")
-            return 1
         if PUBLIC_OUTPUT:
-            value = _without_private(value)
+            value = _without_private(value, *args.key.split("."))
+        if value == _HIDDEN:
+            _warn(f"{args.key}: {_HIDDEN}")
+            return 1
         if value is None:
             _warn(f"{args.key}: not set")
             return 1
@@ -2008,7 +2012,8 @@ def _sync(ws: Workspace) -> int:
     code = _sync_all(ws)
     told.append("" if ws.is_writer else _work_round(ws))
     for text in dict.fromkeys(filter(None, told)):
-        _say(f"work: {text}")
+        # (It names threads.)
+        _say(f"work: {'something to read (--show-private)' if PUBLIC_OUTPUT else text}")
     return code
 
 

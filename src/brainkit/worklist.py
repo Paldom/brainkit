@@ -331,7 +331,7 @@ def merge(
             out[hunk.at : hunk.at + len(hunk.old)] = hunk.new
         return Merged(out)
     done = Merged(list(lines), exact=False)
-    parts = [(hunk, _blocks(hunk.old), _blocks(hunk.new)) for hunk in hunks]
+    parts = [(h, _blocks(h.old, h.at), _blocks(h.new, h.at)) for h in hunks]
     _unmove(parts, lines)
     # First what changed inside the sections, under the names they had.
     for hunk, old, new in parts:
@@ -379,22 +379,31 @@ def _unmove(
     is: which of the two places it has is not worth losing it for. (One that
     somebody else deleted comes back in its new place: it was still wanted.)"""
     for hunk, old, _new in parts:
+        s = section(lines, hunk.section)
+        inside = lines[s.start : s.end] if s is not None else []
         for other, _old, new in parts:
             if other is hunk or key(other.section) != key(hunk.section):
                 continue
             for line in [x for x in old[0][1] if x.strip()]:
                 # (As often as it stands in both.)
-                if line in new[0][1] and line in lines:
+                if line in new[0][1] and line in inside:
                     old[0][1].remove(line)
                     new[0][1].remove(line)
 
 
-def _blocks(lines: Sequence[str]) -> list[_Block]:
+def heading_in(line: str, at: int) -> str | None:
+    """The heading that ``line`` is at line ``at`` of a text: the ``# `` title
+    of the whole list, at its top, is none (as in :func:`sections`)."""
+    return None if at == 0 and line.lstrip().startswith("# ") else heading(line)
+
+
+def _blocks(lines: Sequence[str], at: int) -> list[_Block]:
     """Lines cut at their headings: what belongs to the section around them
-    first (title ``""``), then each section they bring."""
+    first (title ``""``), then each section they bring. ``at`` is where in the
+    text they start."""
     out: list[tuple[str, list[str]]] = [("", [])]
-    for line in lines:
-        title = heading(line)
+    for i, line in enumerate(lines, at):
+        title = heading_in(line, i)
         if title:
             out.append((title, []))
         else:

@@ -484,7 +484,13 @@ def _edit(board: Board, change: Change, at: str) -> None:
     before = board.lines()
     exact = worklist.digest(before) == change.text("base")
     if not exact:
-        hunks = [_renamed(board, before, hunk) for hunk in hunks]
+        known = {
+            key(title)
+            for hunk in hunks
+            for i, line in enumerate(hunk.old, hunk.at)
+            if (title := worklist.heading_in(line, i))
+        }
+        hunks = [_renamed(board, before, hunk, known) for hunk in hunks]
     merged = worklist.merge(
         before, change.text("base"), hunks, f"{change.machine}, {at[5:10]}"
     )
@@ -510,8 +516,11 @@ def _edit(board: Board, change: Change, at: str) -> None:
             _log(thread, change.entry("next", text, at))
 
 
-def _renamed(board: Board, lines: Sequence[str], hunk: worklist.Hunk) -> worklist.Hunk:
-    """A hunk with the headings it knows by a former name under the present one."""
+def _renamed(
+    board: Board, lines: Sequence[str], hunk: worklist.Hunk, known: Collection[str]
+) -> worklist.Hunk:
+    """A hunk with the headings it knows by a former name under the present one.
+    ``known`` are those the edit took out: one it puts in again was moved."""
 
     def now(title: str) -> str:
         if not title or worklist.section(lines, title) is not None:
@@ -519,11 +528,19 @@ def _renamed(board: Board, lines: Sequence[str], hunk: worklist.Hunk) -> worklis
         thread = titled(board, title)
         return thread.title if thread is not None else title
 
-    old = [
-        f"## {now(title)}" if (title := worklist.heading(line)) else line
-        for line in hunk.old
-    ]
-    return dataclasses.replace(hunk, section=now(hunk.section), old=tuple(old))
+    def renamed(rows: Sequence[str]) -> tuple[str, ...]:
+        titles = [worklist.heading_in(x, i) for i, x in enumerate(rows, hunk.at)]
+        return tuple(
+            f"## {now(title)}" if title and key(title) in known else line
+            for title, line in zip(titles, rows, strict=True)
+        )
+
+    return dataclasses.replace(
+        hunk,
+        section=now(hunk.section),
+        old=renamed(hunk.old),
+        new=renamed(hunk.new),
+    )
 
 
 def _said(lines: Iterable[str]) -> set[str]:
@@ -552,6 +569,12 @@ def _reconcile(
         thread.was = [*[x for x in thread.was if key(x) != key(title)], thread.title]
         thread.title = title
         _touch(thread, at)
+        steps = [
+            worklist.field_of(worklist.body(text, name), "next")
+            for text, name in ((before, old), (after, title))
+        ]
+        if steps[0] != steps[1]:
+            thread.next_by, thread.next_at = change.by, at
     pairs = list(zip(fresh, gone, strict=False))
     for title in gone:
         thread = had.get(key(title))
@@ -746,9 +769,15 @@ def _take(board: Board, change: Change, at: str) -> None:
             _log(thread, change.entry("note", text, at))
         return
     ask.taken = change.entry("taken", "", at)
-    if thread is not None and said is not None:
+    used = change.text("text") or (said.text if said is not None else "")
+    if thread is not None and said is not None and said.text == used:
         text = f"{ask.text} -> {said.text}"
         _log(thread, dataclasses.replace(said, kind="answer", text=text))
+    elif thread is not None:
+        # (It was used where the other answer had not been heard of yet.)
+        others = "; ".join(a.text for a in ask.answers if a.text != used)
+        text = f"{ask.text} -> {used or '?'} was used; also answered: {others}"
+        _log(thread, change.entry("note", text, at))
 
 
 def _withdraw(board: Board, change: Change, at: str) -> None:
@@ -1084,9 +1113,10 @@ def _typed_into(
     own = [v for v in known if mark and v.mark == mark]
     if own:
         here = _words(lines)
+        saved, last = _said(lines), _said(own[0].raw)
         for old in reversed(own if own[0] is not known[0] else []):
             was, now = _words(old.raw), _words(own[0].raw)
-            if was < now and not (now - was) & here and not here <= now:
+            if was < now and not (now - was) & here and not saved <= last:
                 return old, True
         return own[0], True
     nearest = min(known, key=lambda v: _distance(v.raw, lines), default=None)
@@ -1144,13 +1174,19 @@ def _spoken(
     if base is not None and base.said:
         same = difflib.SequenceMatcher(None, base.raw, lines, autojunk=False)
         left = set(base.said)
+        were, are = _instructions(base.raw), _instructions(lines)
+        stood = {key(s.title) for s in worklist.sections(base.raw)}
         for a, b, size in same.get_matching_blocks():
             for k in range(size):
-                if a + k in left:
+                about = are.get(b + k, ("", ""))[0]
+                # (Under a heading that stood there too it is about another
+                # thread; under a new one, about a thread with a new name.)
+                if a + k in left and (
+                    about not in stood or about == were.get(a + k, ("", ""))[0]
+                ):
                     over.add(b + k)
                     left.discard(a + k)
         # (And in a section that was moved: the same words about the same thread.)
-        were, are = _instructions(base.raw), _instructions(lines)
         for i in left:
             again = [j for j, said_of in are.items() if j not in over]
             over |= set([j for j in again if are[j] == were.get(i)][:1])
@@ -1204,7 +1240,9 @@ def _take_in(ws: Workspace, view: View, typed: str) -> None:
             view.said.append(f"{DIRNAME}/{LIST_FILENAME} was empty: it was put back.")
         return
     # (With each heading once, as the list has them: see worklist.joined.)
-    before = worklist.joined(base.lines) if base is not None else [""]
+    # (A list of the owner's own can have a title; ours gives way to it.)
+    top = STARTER.splitlines()[0] if text[0].startswith("# ") else ""
+    before = worklist.joined(base.lines) if base is not None else [top]
     hunks = worklist.diff(before, worklist.joined(text))
     if not certain:
         hunks = _only_added(hunks)
@@ -2120,7 +2158,8 @@ def take(ws: Workspace, ref: str) -> tuple[Ask, str]:
                 f"it says now: work ask {asked.thread} ... --instead {asked.id}"
             )
         said.append(given.text)
-        return [{"op": "take", "ask": asked.id, **_doing(ws, AGENT)}]
+        row = {"op": "take", "ask": asked.id, "text": given.text}
+        return [{**row, **_doing(ws, AGENT)}]
 
     board = refresh(ws, make).board
     return _asked(board, ref), said[0]

@@ -800,7 +800,7 @@ def _content_problems(
         for term in target.forbid
         if _words(term).strip() and _words(term) in spoken
     ]
-    if target.audience == "public" and re.search(WORK_MARK, added, re.MULTILINE):
+    if target.audience == "public" and re.search(WORK_MARK, outgoing):
         problems.append("the change holds a copy of the work list, which is private")
     leaked = leaks(ws, target, outgoing, known)
     if leaked:

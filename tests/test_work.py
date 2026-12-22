@@ -1481,3 +1481,171 @@ def test_a_line_that_is_deleted_in_a_window_that_stayed_open(
     work.add(ws, "", "from an agent")
     board = saved(ws, text)
     assert "buy milk" not in board.text and "from an agent" in board.text
+
+
+# --- round 4 --------------------------------------------------------------------
+
+
+def apart(base: str, *edits: str) -> work.Board:
+    """Each of ``edits`` typed into ``base`` on a machine of its own, unheard of
+    by the others; the first is the oldest."""
+
+    def edit(me: str, day: int, old: str, new: str) -> work.Change:
+        before = worklist.split(old)
+        hunks = worklist.diff(before, worklist.split(new))
+        row = {
+            "op": "edit",
+            "by": work.OWNER,
+            "at": f"2026-12-{day:02}T10:00:00.000000+00:00",
+            "base": worklist.digest(before),
+            "hunks": [hunk.to_json() for hunk in hunks],
+        }
+        return work._change(me, row)
+
+    board = work.compose(work.Board(text=""), [edit("hub", 1, "", base)], "9999")
+    assert board.text.strip() == base.strip()
+    changes = [
+        edit(f"m{n}", 2 + n, board.text, new) for n, new in enumerate(edits, start=1)
+    ]
+    return work.compose(board, changes, "9999")
+
+
+TWO = "# Work\n\n## Alpha\n- [ ] a1\n\n## Beta\n- [ ] b1\n\n## inbox\n"
+
+
+def test_done_under_another_heading_is_not_taken_for_the_old_one(
+    ws: Workspace,
+) -> None:
+    work.refresh(ws)
+    saved(ws, "# Work\n\n## Alpha\n- [ ] a1\n\n## Beta\n- [ ] b1\n## inbox\n")
+    typed(ws, "- [ ] a1\n", "- [ ] a1\ndone\n")
+    buffer = work.list_path(ws).read_text("utf-8")
+    assert [t.title for t in work.refresh(ws).board.open_threads()] == ["Beta"]
+    stale = buffer.replace("## Alpha\n- [ ] a1\ndone\n\n", "")
+    board = saved(ws, stale.replace("- [ ] b1\n", "- [ ] b1\ndone\n\n"))
+    assert not board.open_threads()
+
+
+def test_a_quoted_or_published_copy_of_the_list_is_known_too(ws: Workspace) -> None:
+    local = ws.root / ".brainkit" / "local.toml"
+    local.write_text('[git]\nmode = "local"\n', encoding="utf-8")
+    with (ws.root / wsp.PROFILE_FILENAME).open("a", encoding="utf-8") as profile:
+        profile.write('\n[targets.site]\npath = "site"\naudience = "public"\n')
+    ws = wsp.load(ws.root)
+    work.open_thread(ws, "IndigoMerger")
+    (board,) = ws.state.glob(work.BOARD_PATTERN)
+    quoted = "".join(
+        f"> {line}\n" for line in work.list_path(ws).read_text("utf-8").splitlines()
+    )
+    (ws.root / "old.json").write_bytes(board.read_bytes())
+    (ws.root / "mail.md").write_text(quoted, encoding="utf-8")
+    sync.commit(ws, "all")
+    listed = subprocess.run(
+        ["git", "-C", str(ws.root), "ls-files"], capture_output=True, text=True
+    ).stdout.split()
+    assert "brainkit.toml" in listed and not {"old.json", "mail.md"} & set(listed)
+    site = targets.get(ws, "site")
+    for added, said in ((quoted, ""), (board.read_text("utf-8"), ""), ("x", quoted)):
+        problems = targets._content_problems(ws, site, added, said)
+        assert any("copy of the work list" in problem for problem in problems)
+
+
+def test_the_list_is_private_also_without_its_mark(ws: Workspace) -> None:
+    path = work.list_path(ws)
+    path.parent.mkdir()
+    path.write_text("## IndigoMerger\n- call the bank\n", encoding="utf-8")
+    assert main(["--workspace", str(ws.root), "capture", str(path)]) == 0
+    assert [is_private(i.latest.sensitivity) for i in bronze.items(ws)] == [True]
+
+
+def test_the_title_of_the_list_is_not_a_thread(ws: Workspace) -> None:
+    path = work.list_path(ws)
+    path.parent.mkdir()
+    path.write_text("# Work\n\nWeekly notes.\n\n## Launch\n- [ ] Ship\n", "utf-8")
+    board = work.refresh(ws).board
+    assert [t.title for t in board.open_threads()] == ["Launch"]
+    assert "Weekly notes." in board.text and board.text.count("# Work") == 1
+    renamed = TWO.replace("# Work", "# My work")
+    board = apart(TWO, TWO.replace("a1", "a1, today"), renamed)
+    assert [t.title for t in board.open_threads()] == ["Alpha", "Beta"]
+
+
+def test_a_line_that_moved_and_was_deleted_stands_elsewhere_too() -> None:
+    beta = "\n## Beta\n- [ ] tests\n"
+    board = apart(
+        f"## Alpha\n- [ ] tests\n- [ ] ship\n- [ ] pack\n{beta}",
+        f"## Alpha\n- [ ] ship\n- [ ] pack\n{beta}",
+        f"## Alpha\n- [ ] ship\n- [ ] pack\n- [ ] tests\n{beta}",
+    )
+    assert "- [ ] tests" in worklist.body(board.lines(), "Alpha")
+    assert "- [ ] tests" in worklist.body(board.lines(), "Beta")
+
+
+@pytest.mark.parametrize("more", ["", "- [ ] a2\n"])
+def test_a_thread_renamed_here_and_moved_there_is_one_thread(more: str) -> None:
+    alpha, beta = "## Alpha\n- [ ] a1\n\n", "## Beta\n- [ ] b1\n- [ ] b2\n- [ ] b3\n\n"
+    board = apart(
+        f"{alpha}{beta}## inbox\n",
+        f"## Alpha v2\n- [ ] a1\n{more}\n{beta}## inbox\n",
+        f"{beta}{alpha}## inbox\n",
+    )
+    assert {t.title for t in board.open_threads()} == {"Alpha v2", "Beta"}
+    body = worklist.body(board.lines(), "Alpha v2")
+    assert "- [ ] a1" in body and (not more or "- [ ] a2" in body)
+
+
+def test_a_rename_to_a_name_that_was_given_elsewhere_meanwhile() -> None:
+    base = "# Work\n\n## Alpha\n- [ ] a1\n\n## inbox\n"
+    board = apart(
+        base,
+        base.replace("## inbox", "## Beta\n- [ ] b1\n\n## inbox"),
+        base.replace("## Alpha", "## Beta"),
+    )
+    assert worklist.titles(board.lines()).count("Beta") == 1
+    body = worklist.body(board.lines(), "Beta")
+    assert "- [ ] a1" in body and "- [ ] b1" in body
+
+
+def test_an_answer_that_was_used_while_another_was_given_is_told(trio: Trio) -> None:
+    rounds(trio)
+    work.open_thread(trio.be("hub"), "Login")
+    ask = work.ask(trio.be("hub"), "login", "Where?", meanwhile="waits")
+    rounds(trio, "hub", "alpha", "beta")
+    work.answer(trio.be("alpha"), ask.id, "staging")
+    work.answer(trio.be("beta"), ask.id, "production")
+    assert work.take(trio.be("alpha"), ask.id)[1] == "staging"
+    rounds(trio)
+    (thread,) = work.published(trio.be("hub")).open_threads()
+    told = " ".join(entry.text for entry in thread.entries)
+    assert "staging" in told and "production" in told
+
+
+def test_a_new_name_and_a_new_step_in_one_save() -> None:
+    base = "## Alpha\nnext: agent step\n- [ ] a1\n"
+    board = apart(base, base.replace("Alpha", "Alpha v2").replace("agent", "my own"))
+    (thread,) = board.open_threads()
+    assert thread.title == "Alpha v2" and thread.next_at.startswith("2026-12-03")
+
+
+def test_a_tick_in_a_second_window_keeps_what_the_first_added(ws: Workspace) -> None:
+    work.refresh(ws)
+    saved(ws, "## Trip\n- [ ] pack\n\n## inbox\n")
+    second = work.list_path(ws).read_text("utf-8")
+    typed(ws, "- [ ] pack\n", "- [ ] pack\n- [ ] book the train\n")
+    work.refresh(ws)
+    work.add(ws, "trip", "from an agent")
+    board = saved(ws, second.replace("- [ ] pack", "- [x] pack"))
+    assert "- [x] pack" in board.text and "book the train" in board.text
+    assert "from an agent" in board.text
+
+
+def test_the_same_word_under_a_heading_that_stood_there_too() -> None:
+    """The comparison of two texts can pair a ``done`` with one of another
+    thread: what it is about decides."""
+    raw = ["## Alpha", "- a1", "done", "", "## Beta", "- b1", "## inbox"]
+    base = work._Version(1, "m1", raw, frozenset({2}), [x for x in raw if x != "done"])
+    board = work.Board(text="## Beta\n- b1\n\n## inbox\n")
+    lines = ["## Beta", "- b1", "done", "", "## inbox"]
+    text, said, _taken = work._spoken(lines, board, {}, base)
+    assert [(row["op"], row["name"]) for row in said] == [("done", "Beta")]
+    assert "done" not in text

@@ -337,7 +337,7 @@ brainkit role writer --force     # the old writer is gone: it asks first; --yes 
 | Keeps docs current                    | No                         | Not its job                   | Targets: a plan, or one rolling pull request                 |
 
 <details>
-<summary><b>The eight reasons, one line each</b></summary>
+<summary><b>The nine reasons, one line each</b></summary>
 
 - **Portable.** A folder of markdown in Git: clone it, fork it, hand it on.
 - **More than a wiki.** The bundle holds it; search, map and sweep find it.
@@ -345,6 +345,8 @@ brainkit role writer --force     # the old writer is gone: it asks first; --yes 
   it by more than 30% and keeps its history.
 - **Trust labels, not trust claims.** Hits are labelled `derived`, `unsourced`
   or `superseded`, and flagged for hidden or injection-shaped text and secrets.
+- **Newer counts.** Where two notes disagree, the newer trusted one does; the
+  original of the older one stays.
 - **Cited retrieval.** A source hit prints its URL; the skill asks for
   citations.
 - **Idempotent ingestion.** A source cited by five runs stays one note.

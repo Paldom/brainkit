@@ -32,7 +32,10 @@ brainkit ingest-notes page.md --namespace gold       # one identity for a page y
   you actually read. It is as private as the most private of them.
 - `use:` and `gold:` lines in a page you import are ignored. Only the owner's
   commands (`capture --use`, `label --use`, `capture --gold`, `gold`) set them.
-- A change of fact is recorded, not overwritten: write the new note with
+- A newer source you can trust overwrites what a page says: put the new fact in
+  place of the old, cite the newer note, and keep one dated line of what it
+  replaced ("until 2026-06-02: 1 May"). The originals stay as they are.
+- When the whole page is replaced: write the new note with
   `supersedes: ["old-id"]` and set `superseded_by: "new-id"` on the old one.
 - A large shrink of an existing note is refused unless `--force`.
 - `RULES.md` at the workspace root is the owner's rulebook. Read it before

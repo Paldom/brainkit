@@ -21,6 +21,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 from brainkit import (
     agentjob,
@@ -42,6 +43,7 @@ from brainkit import (
     sync,
     targets,
     trust,
+    work,
     workspace,
 )
 from brainkit.brain import (
@@ -70,6 +72,7 @@ COMMANDS = frozenset(
         "gold",
         "questions",
         "answer",
+        "work",
         "privacy",
         "normalize",
         "session",
@@ -276,6 +279,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     )
     reply.add_argument("id", help="The question's id (as `questions` prints it)")
     reply.add_argument("answer", help="One of the answers the question offers")
+    _work_parser(sub)
 
     private = sub.add_parser(
         "privacy",
@@ -615,6 +619,57 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     check.add_argument("--json", action="store_true")
 
 
+def _work_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    threads = sub.add_parser(
+        "work",
+        help=(
+            "What is being worked on: the open threads, their next steps, what "
+            "waits for the owner (alone: the overview)"
+        ),
+    )
+    acts = threads.add_subparsers(dest="action")
+
+    def act(name: str, text: str, *refs: str, owner: bool = True) -> Any:
+        one = acts.add_parser(name, help=text)
+        for ref in refs:
+            one.add_argument(ref)
+        if owner:
+            one.add_argument(
+                "--owner", action="store_true", help="On the owner's word, not yours"
+            )
+        return one
+
+    act("show", "One thread with everything behind it", "ref", owner=False)
+    one = act("open", "Open a thread, or take a finished one up again", "title")
+    one.add_argument("--next", default="", help="Its next step")
+    one.add_argument("--target", default="", help="The output it is for")
+    act("add", "Add a line to tick", "ref", "text")
+    act("inbox", "Add a loose line, for no thread yet", "text")
+    act("tick", "Tick a line (its words, or a part of them)", "ref", "text")
+    act("next", "Set the next step", "ref", "text")
+    one = act("note", "Write down what was decided, rejected or checked", "ref")
+    one.add_argument("text", nargs="?", default="")
+    one.add_argument("--decided", default="")
+    one.add_argument("--rejected", default="", help="What, and why")
+    one.add_argument("--verified", default="", metavar="COMMAND -> RESULT")
+    one = act("ask", "Put a question that holds a thread", "ref", "text", owner=False)
+    one.add_argument(
+        "--if-unanswered",
+        required=True,
+        metavar="TEXT",
+        help="What happens until it is answered (silence never approves)",
+    )
+    one.add_argument("--covers", metavar="FILE", help="The file it is about")
+    one.add_argument("--instead", default="", metavar="ID", help="It replaces this one")
+    act("answer", "Record the owner's answer", "ref", "text", owner=False)
+    act("take", "Use an answer (once), before acting on it", "ref", owner=False)
+    act("withdraw", "Take a question back", "ref", "text", owner=False)
+    one = act("done", "Finish a thread: it is filed and leaves the list", "ref")
+    one.add_argument("--verified", default="", metavar="COMMAND -> RESULT")
+    act("rename", "Give a thread another heading", "ref", "title")
+    act("same", "A new heading is an older thread, renamed", "ref", "old", owner=False)
+
+
 def _subs_pointer(ws: Workspace, flag: str) -> str:
     names = [sub.name for sub in subs.declared(ws)]
     if not names:
@@ -697,6 +752,15 @@ def pointer(ws: Workspace) -> str:
         '`forget <id>`. "That is private" / "that is public": `label <id>\n'
         "private|public`. Files the owner puts in the workspace's `drop/` folder\n"
         "are filed by themselves.\n"
+        "\n"
+        f"WORK. `{command} work` shows what is open and what waits for the owner;\n"
+        "`work show <thread>` before you continue one. For work that outlives this\n"
+        'session: `work open "<title>"`, and before you stop `work next` and `work\n'
+        "note` (--decided, --rejected with the reason, --verified). `work done\n"
+        '<thread> --verified "<command> -> <result>"` finishes one with nothing\n'
+        "left open. `work ask` puts a\n"
+        "question that holds a thread; silence approves nothing. Where the list and\n"
+        "a repository disagree, trust the repository.\n"
         "\n"
         f"{PRIVATE_NOTES}"
         "\n"
@@ -807,6 +871,8 @@ def now(ws: Workspace, *, mark: bool = True, public_output: str = "") -> str:
     except (OSError, ValueError, KeyError, TypeError):
         since = ""
     new = bronze.arrivals(ws, since) if since else {}
+    if public_output:
+        new = {k: n for k, n in new.items() if k not in privacy.PRIVATE_CHANNELS}
     if new:
         lines.append(
             f"New since your last session here: {sum(new.values())} ({_counts(new)})."
@@ -822,6 +888,10 @@ def now(ws: Workspace, *, mark: bool = True, public_output: str = "") -> str:
             f"Waiting for the owner: {asked} question(s). Ask them now, in one "
             f"message: `{how}`."
         )
+    if not (read_ceiling() or public_output):
+        # (Never at the price of the rest of the session start.)
+        with contextlib.suppress(OSError, ValueError):
+            lines += [text for text in [work.line(ws)] if text]
     if not (read_ceiling() or public_output):
         lines += _gold_block(ws.name, top, since, own=True)
         if over is not None and over.ws is not None:
@@ -1244,7 +1314,8 @@ def _answer(args: argparse.Namespace, ws: Workspace) -> int:
     todo = list(asked.answers.get(word, ()))
     # (A watched folder is this machine's own: its rule is in this machine's
     # settings, and its answer is carried out here.)
-    here = bool(todo) and todo[0] == "watch"
+    # The work list is changed on any machine.)
+    here = bool(todo) and todo[0] in ("watch", "work")
     if todo and not here and not ws.is_writer:
         # The writer knows whether the question still stands (a newer
         # revision may have settled it there): it is asked, not told what to
@@ -1305,6 +1376,89 @@ def _moved_on(ws: Workspace, asked: questions.Question) -> bool:
             return False
         return bool(then) and then[-1].sha256 != latest.sha256
     return False
+
+
+def _work(args: argparse.Namespace, ws: Workspace) -> int:
+    act = args.action
+    by = work.OWNER if getattr(args, "owner", False) else work.AGENT
+    if not act:
+        view = work.refresh(ws)
+        for text in work.overview(ws, view):
+            _say(text)
+        return 0
+    if act == "show":
+        _say(work.show(ws, args.ref))
+        return 0
+    if act == "open":
+        thread = work.open_thread(
+            ws, args.title, step=args.next, target=args.target, by=by
+        )
+        _say(f"{thread.id}: open ('{thread.title}')")
+    elif act == "add":
+        _say(f"added: {work.add(ws, args.ref, args.text, by=by)}")
+    elif act == "inbox":
+        _say(f"in the inbox: {work.add(ws, '', args.text, by=by)}")
+    elif act == "tick":
+        _say(f"ticked: {work.tick(ws, args.ref, args.text, by=by)}")
+    elif act == "next":
+        _say(f"next: {work.set_next(ws, args.ref, args.text, by=by)}")
+    elif act == "note":
+        said = [
+            ("decided", args.decided),
+            ("rejected", args.rejected),
+            ("verified", args.verified),
+            ("note", args.text),
+        ]
+        _say(f"noted: {work.note(ws, args.ref, said, by=by)}")
+    elif act == "ask":
+        asked = work.ask(
+            ws,
+            args.ref,
+            args.text,
+            meanwhile=args.if_unanswered,
+            covers=Path(args.covers) if args.covers else None,
+            instead=args.instead,
+        )
+        _say(f"ask: {asked.text}")
+        _say(f"     until answered: {asked.meanwhile}")
+        _say(f'     the answer: brainkit work answer {asked.id} "<their words>"')
+        _say(f"     before you act on it: brainkit work take {asked.id}")
+    elif act == "answer":
+        _say(f"{work.answer(ws, args.ref, args.text).id}: recorded")
+    elif act == "take":
+        asked, text = work.take(ws, args.ref)
+        _say(f"{asked.id}: {text}")
+        _say("It is used now: it covers this once, and nothing else.")
+        if not ws.is_writer:
+            _say(
+                f"(This machine mirrors {ws.writer}: that no other machine used it "
+                "too is known after the next sync.)"
+            )
+    elif act == "withdraw":
+        _say(f"{work.withdraw(ws, args.ref, args.text).id}: taken back")
+    elif act == "done":
+        thread = work.finish(ws, args.ref, args.verified, by=by)
+        _say(
+            f"{thread.id}: finished"
+            + (f", filed as {thread.filed}" if thread.filed else ", being filed")
+        )
+    elif act == "rename":
+        thread = work.rename(ws, args.ref, args.title, by=by)
+        _say(f"{thread.id}: now '{thread.title}'")
+    else:
+        thread = work.same(ws, args.ref, args.old)
+        _say(f"{thread.id}: '{thread.title}' goes on from there")
+    return 0
+
+
+def _work_round(ws: Workspace) -> str:
+    """Bring the work list up to date around a sync. What goes wrong with it is
+    said, and never stops the sync itself."""
+    try:
+        said = work.refresh(sync.fresh(ws)).said
+    except (OSError, ValueError) as e:
+        return f"the work list was left as it is: {e}"
+    return "; ".join(said)
 
 
 def _privacy(args: argparse.Namespace, ws: Workspace) -> int:
@@ -1812,6 +1966,17 @@ def _session(args: argparse.Namespace, ws: Workspace | None) -> int:
 
 
 def _sync(ws: Workspace) -> int:
+    # Before: what was typed here is in this machine's log when it is sent,
+    # and is kept when the other side cannot be reached. After: what arrived.
+    told = [_work_round(ws)]
+    code = _sync_all(ws)
+    told.append("" if ws.is_writer else _work_round(ws))
+    for text in dict.fromkeys(filter(None, told)):
+        _say(f"work: {text}")
+    return code
+
+
+def _sync_all(ws: Workspace) -> int:
     if ws.is_writer:
         # First: is this machine still the one that writes? (Asked of every
         # other copy it knows of; a conflict is an error, and says what to do.)
@@ -1869,6 +2034,14 @@ def _outcome(name: str, status: str, message: str) -> jobs.Outcome:
 
 
 def _job_sync(ws: Workspace) -> jobs.Outcome:
+    told = [_work_round(ws)]
+    done = _job_sync_all(ws)
+    told.append("" if ws.is_writer else _work_round(ws))
+    message = "; ".join(dict.fromkeys(filter(None, [done.message, *told])))
+    return dataclasses.replace(done, message=message)
+
+
+def _job_sync_all(ws: Workspace) -> jobs.Outcome:
     if ws.is_writer:
         admitted = bronze.admit(ws)
         # A purged session's copy that a mirror sent again before it heard.
@@ -2680,6 +2853,7 @@ def run(args: argparse.Namespace, ws: Workspace | None) -> int:
             "label": _label,
             "questions": _questions,
             "answer": _answer,
+            "work": _work,
             "privacy": _privacy,
             "pull": _agent,
             "proposals": _proposals,

@@ -52,7 +52,7 @@ from pathlib import Path
 
 from brainkit import Note, subs, sync, trust, workspace
 from brainkit.brain import _iter_notes, hidden, sensitivity_rank
-from brainkit.workspace import Workspace, glob_pattern
+from brainkit.workspace import WORK_MARK, Workspace, glob_pattern
 
 # argv, cwd, extra environment -> the finished process. An empty value in the
 # extra environment REMOVES that variable for the child.
@@ -800,6 +800,8 @@ def _content_problems(
         for term in target.forbid
         if _words(term).strip() and _words(term) in spoken
     ]
+    if target.audience == "public" and re.search(WORK_MARK, added, re.MULTILINE):
+        problems.append("the change holds a copy of the work list, which is private")
     leaked = leaks(ws, target, outgoing, known)
     if leaked:
         problems.append(

@@ -8,6 +8,32 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **A work list.** `work/todo.md` holds the open threads of a project: a
+  heading, a next step, lines to tick. You type in it on any machine; agents use
+  `brainkit work` (`open`, `add`, `tick`, `next`, `note`, `done`). `work/NOW.md`
+  shows what waits for you, what is open with its age, and what was finished in
+  the last 14 days. It is one list: the writer publishes it, and another machine
+  does when the writer role moves.
+- **Finished threads are filed as private records**, with what was decided,
+  rejected and checked.
+- **Questions that hold a thread** (`work ask`): stored before they are shown,
+  with what happens until they are answered. An answer is used once
+  (`work take`), and not when the file it was about changed since.
+- **The session start says how much work is open**, in counts.
+- A session is linked to the threads it worked on (Claude Code and Codex).
+
+### Changed
+
+- The generated `.gitignore` block also names `work/todo.md` and `work/NOW.md`.
+- `threads` is a reserved channel: a link or a source cannot be called that.
+- **What brainkit keeps for itself is private when it is captured or linked**:
+  logs, sessions, originals and records of a workspace, also from another brain.
+  Until now such a file was public in a brain whose default is public.
+- In the folder of a public output, the session start no longer counts what
+  arrived in private channels.
+
 ### Known limits of 0.8.1
 
 These were found by review and are not fixed. They add to the known limits

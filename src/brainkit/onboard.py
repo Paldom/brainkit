@@ -22,7 +22,7 @@ import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from brainkit import drop, jobs, sessions, sync, workspace
+from brainkit import drop, jobs, sessions, sync, work, workspace
 from brainkit.workspace import ConfigError, Workspace
 
 HOME_DIRNAME = "brains"
@@ -339,6 +339,9 @@ def setup(
         done.append(
             f"created {drop.folder(ws)}: files put there are filed by themselves"
         )
+    if not work.list_path(ws).exists():
+        work.refresh(ws)
+        done.append(f"created {work.list_path(ws)}: the list of what is open")
     if timer:
         done += jobs.install(home=home)
     return ws, done

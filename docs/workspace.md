@@ -24,7 +24,8 @@ acme/                          one workspace per project
 ├── eval/cases.jsonl           questions with known answers             writer
 ├── inbox/<machine>/           what a machine captured, awaiting the writer
 ├── sessions/<machine>/        agent session transcripts
-├── state/<machine>/           machine card, job status, questions, forgotten list
+├── state/<machine>/           machine card, job status, questions, work log
+├── work/                      the work list (todo.md) and its overview (NOW.md)
 ├── drop/                      your files, on this machine only
 └── .brainkit/                 this machine only: local.toml, locks, caches
 ```
@@ -111,6 +112,7 @@ brainkit --workspace acme pointer --write ~/git/api/AGENTS.md
 | `HOLDS: …`                            | How many notes, then the top of the map                                                                                                        |
 | `New since your last session here: …` | What arrived since the last session on this machine, by channel                                                                                |
 | `Waiting for the owner: …`            | How many questions wait                                                                                                                        |
+| `WORK: …`                             | How many threads are open and stale, how many of their questions wait. Counts only, never the words of a next step                             |
 | `GOLD: …`                             | What the owner declared, word for word, also from the brain above                                                                              |
 | Waiting block                         | Plans awaiting approval, unreadable files, items queued for the writer, jobs that failed three times in a row or have not succeeded for a week |
 
@@ -245,14 +247,14 @@ With no use note the line reads
 agent that reads the note. It opens no gate: a private note stays out of every
 public audience's reads and out of every public target.
 
-| Topic                       | Rule                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Labels                      | A record's label lives with its original. A page cannot go below the notes it was built from, and a note that becomes private takes the pages built from it along                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| Older words                 | `client`, `internal` and `restricted` are still accepted. Each ranks where it did and reads as private. No stored label is rewritten. An unknown label counts as the strictest                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| A brain an older setup made | A profile with `[intake] sensitivity = "restricted"` stays private as a whole, and one question is queued about it. `setup` no longer writes that line                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| Research notes              | A page a research run archived is public unless it names a private term. In a brain an older setup made private, `privacy research` lists the run notes still labelled `restricted` that would become public; `privacy research public` does it. A run with a source that names a private term, has a use note or looks like it holds a credential stays private; so does anything you labelled by hand                                                                                                                                                                                                    |
-| An import never lowers      | `ingest-notes` cannot make a page less private than it is, whatever the file says of itself, and cannot file a record: `label` and `capture` do those, on the owner's word                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| In a public output's folder | In the folder of a target whose `audience` is `public`, `search`, `context`, `map`, `sweep`, `read`, `verify` and the MCP server show public notes only, and the session start shows no titles and no gold. `--show-private` lifts it for one command, on the owner's word. Commands that only list private things (`statements`, `questions`, `brief`, `session`, `targets` without `--check`, `proposals list` and `show`, `lint`, `eval`, `forget` without an id, `privacy research`) are refused there without it. `capture` works as everywhere, and says there only that an item is private, not why |
+| Topic                       | Rule                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Labels                      | A record's label lives with its original. A page cannot go below the notes it was built from, and a note that becomes private takes the pages built from it along                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Older words                 | `client`, `internal` and `restricted` are still accepted. Each ranks where it did and reads as private. No stored label is rewritten. An unknown label counts as the strictest                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| A brain an older setup made | A profile with `[intake] sensitivity = "restricted"` stays private as a whole, and one question is queued about it. `setup` no longer writes that line                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Research notes              | A page a research run archived is public unless it names a private term. In a brain an older setup made private, `privacy research` lists the run notes still labelled `restricted` that would become public; `privacy research public` does it. A run with a source that names a private term, has a use note or looks like it holds a credential stays private; so does anything you labelled by hand                                                                                                                                                                                                            |
+| An import never lowers      | `ingest-notes` cannot make a page less private than it is, whatever the file says of itself, and cannot file a record: `label` and `capture` do those, on the owner's word                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| In a public output's folder | In the folder of a target whose `audience` is `public`, `search`, `context`, `map`, `sweep`, `read`, `verify` and the MCP server show public notes only, and the session start shows no titles and no gold. `--show-private` lifts it for one command, on the owner's word. Commands that only list private things (`statements`, `questions`, `brief`, `work`, `session`, `targets` without `--check`, `proposals list` and `show`, `lint`, `eval`, `forget` without an id, `privacy research`) are refused there without it. `capture` works as everywhere, and says there only that an item is private, not why |
 
 ### Questions for the owner
 
@@ -443,6 +445,105 @@ a correction ("from now on …", "we decided …"). They are candidates only: th
 rule picks too many turns that are not decisions to file them unseen. Kept ones
 are stored word for word and dated by their turn. `[sessions] statements = true`
 files them without asking.
+
+## Work: what is open
+
+A _thread_ is one line of work that spans sessions: a heading, its next step, a
+few lines to tick, and behind it what was decided, rejected and checked. There
+is one list of threads per brain, and it is the same on every machine.
+
+| File                         | What it is                                                                    |
+| ---------------------------- | ----------------------------------------------------------------------------- |
+| `work/todo.md`               | The list. Type in it, on any machine, in any editor, offline too              |
+| `work/NOW.md`                | The overview: what waits for you, what is open and where it stands. Generated |
+| `state/<machine>/work.jsonl` | Every change made on that machine, in order. Travels with sync                |
+| `state/<writer>/work-*.json` | The list as the writer published it, with the history of each thread          |
+
+```text
+## SSO login
+target: docs
+next: Write the OIDC rejection into the plan.
+- [ ] docs still show the SAML paragraph
+- [x] read the old contract
+
+## inbox
+- ask Anna about the March cutover
+```
+
+| You type                                   | What happens                                                                                                 |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| A heading (`## …`)                         | A thread opens. Agents can open one too; the overview says so                                                |
+| `next: …`, `- [ ] …`, any other line       | The thread's next step, a line to tick, a note. Loose lines go under `## inbox`                              |
+| Another heading in the place of one        | The same thread, renamed. When that is not clear you are asked, or you say it: `was: SSO login` under it     |
+| `done` on a line of its own                | The thread is finished, and a question it still had is closed                                                |
+| `answer w-91ab3c: …`                       | Your answer to a question the overview shows                                                                 |
+| _(you delete a section)_                   | The thread is off the list. It is not filed                                                                  |
+| The heading of a thread that left the list | For 14 days it is taken up again with its history. Later it is a new thread; a finished one is in its record |
+
+`done`, `answer` and `was:` lines are taken out of the list once they are
+recorded, and a second section with the same heading is joined to the first.
+brainkit changes nothing else of what you typed, except that a line two machines
+changed apart gets the machine and the date behind it.
+
+**One list, published by the writer.** What you type or an agent changes is
+written to the log of the machine it happened on and shows there at once. The
+writer takes the logs in, in order, and publishes the list; every other machine
+shows that after its next sync. When the writer role moves, the new writer
+publishes from then on. A change it had not received is taken in when that
+machine's log arrives.
+
+| When two machines changed the same thread | What you get                                                                                   |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Different lines                           | Both                                                                                           |
+| The same line                             | Both, and the later one says where and when it was typed                                       |
+| The next step                             | The newest; yours before an agent's. The other one is kept in the thread's history             |
+| One finished it, one added to it          | It stays open, or comes back, because there is more to do. A tick alone does not bring it back |
+
+The last line of `todo.md` says which version of the list you typed into. Leave
+it there: it is how an editor that saves an old version over a newer one is
+noticed, and what came in between is kept. The list files brainkit replaces, and
+an overview somebody edited, are kept in `.brainkit/work/kept/` (the last 40).
+
+**Finished threads are filed.** An agent finishes a thread only when nothing in
+it is open and it says what it checked
+(`work done <thread> --verified "pytest -> 41 passed"`). It does not wait for
+you: the overview shows for 14 days what was finished, by whom and with which
+check. The writer files the thread as a private record, so
+`context "SAML rejected" "SSO login"` finds it later. A record you had forgotten
+stays forgotten, also when its thread is finished again.
+
+**Questions hold a thread.** `work ask` stores the question before it shows it,
+with what happens until you answer. Silence approves nothing. An answer is used
+once (`work take`), and not at all when the file it was about (`--covers`) has
+changed since: then you are asked again. `proposals apply` stays a separate
+step.
+
+**The list can be wrong.** A thread nobody touched for 14 days is shown as
+stale, and the overview says how many commits a repository moved since. Where
+the list and a repository disagree, the repository is right.
+
+The list, its overview and its records are private. `todo.md` and `NOW.md` are
+in the generated `.gitignore` block. In the folder of a public output `work` is
+refused without `--show-private`, and the session start does not mention it.
+
+Limits:
+
+- Two windows on one machine that hold the same version of the list are two
+  saves of one file: the second counts, until brainkit has seen the file rest
+  for five minutes (it looks every five). What the second one replaced is in the
+  log.
+- A list that was committed to Git before is taken out of the next commit, not
+  out of the history.
+- A list that is a link to a file outside the workspace is written there, and
+  the Git of that place is yours to watch.
+- `work take` on a mirror cannot know that another machine used the same answer
+  a moment ago. It says so.
+- A change stays in the log of its machine for 60 days, and earlier texts of the
+  list in its `.brainkit/work/` until newer ones take their place (200 texts, 40
+  replaced files), also when you deleted the line or purged the record of its
+  thread.
+- A machine with an older brainkit carries the logs and shows no list. If that
+  is the writer, nothing is published until it is updated; the overview says so.
 
 ## Machines: one writer, many mirrors
 

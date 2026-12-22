@@ -380,13 +380,15 @@ def _capture(
     data: bytes,
     commit: str,
     when: str,
+    path: Path | None = None,
 ) -> bool:
     """Keep one linked file; False when these exact bytes were already kept."""
     from brainkit import privacy
 
     level = link.sensitivity
-    if level == privacy.PUBLIC and privacy.marker(
-        privacy.readable(data.decode("utf-8", errors="replace"))
+    if level == privacy.PUBLIC and (
+        (path is not None and privacy.brainkits_own(path))
+        or privacy.marker(privacy.readable(data.decode("utf-8", errors="replace")))
     ):
         # (As in a watched folder: a file that says "confidential" of itself
         # is kept private, whatever the folder is.)
@@ -499,7 +501,9 @@ def _scan_one(ws: Workspace, link: Link, run: Run) -> Scan:
         when = stamped or modified.isoformat(timespec="seconds")
         # Outside Git a file's revision is when it was written: a file put back
         # exactly as it was is then still a new observation of it.
-        taken = _capture(ws, link, relative, path.name, data, commit or when, when)
+        taken = _capture(
+            ws, link, relative, path.name, data, commit or when, when, path
+        )
         if relative in gone:
             taken = (
                 bronze.request_tombstone(ws, link.name, relative, "", undo=True)

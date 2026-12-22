@@ -109,6 +109,7 @@ every line is brainkit's real output, shortened.</sub>
 | "Apply it"                             | A drafted target update waits for your word; the agent tells you how many are waiting                   |
 | "That is private" / "make that public" | The note is relabelled; a private note can carry what may be used from it                               |
 | "Make that gold"                       | The note is declared gold: shown at every session start and first among matching hits                   |
+| "What am I in the middle of?"          | The open threads with their next step, what waits for you, what was finished lately                     |
 | "Forget X"                             | Hidden from every reader at once (deleted only when you confirm)                                        |
 
 ## Features
@@ -126,6 +127,7 @@ every line is brainkit's real output, shortened.</sub>
 | **Linked projects**     | Read another repository or folder as context, without copying it                                            | [Links](docs/workspace.md#linked-context-other-projects-and-folders) |
 | **Brains in levels**    | A main brain reads its sub-brains; a project brain reads the brain above it                                 | [Sub-brains](docs/workspace.md#sub-brains-one-brain-over-several)    |
 | **Scheduled research**  | Standing questions re-run; a daily round keeps the brain current                                            | [Schedule](docs/workspace.md#research-on-a-schedule)                 |
+| **Work list**           | One to-do list on all your machines: you type, agents tick, finished work becomes a searchable record       | [Work](docs/workspace.md#work-what-is-open)                          |
 | **Sync without merges** | One machine writes, the others read and queue; the writer role can move                                     | [Several machines](#from-research-to-a-public-skill)                 |
 | **Any agent**           | A skill and plugin for Claude Code, a pointer for `AGENTS.md`, an MCP server                                | [Agents](#use-it-from-your-agent)                                    |
 
@@ -370,8 +372,8 @@ pointer; anything else connects over MCP (stdio, read-only except `capture`;
 `context` takes `also`, and there is a `map` tool). A session starts with a
 fixed pointer (how to find, keep and treat private notes) and "The brain now":
 this machine's role, what the brain holds, what arrived, the questions and
-stalled jobs that wait, and the gold. In Claude Code the hook prints both at
-startup, on resume and after a compaction.
+stalled jobs that wait, how much work is open, and the gold. In Claude Code the
+hook prints both at startup, on resume and after a compaction.
 
 ## Commands
 
@@ -386,6 +388,7 @@ startup, on resume and after a compaction.
 | `brainkit label <id> public\|private` / `forget <id>` | Change who may read a note; hide it                                                               |
 | `brainkit privacy` / `questions` / `answer`           | How the brain decides what is private; what waits for you; your answer                            |
 | `brainkit gold [id]` / `statements`                   | Declare or list gold; list decision-like turns from saved sessions (`--keep <id>` files one)      |
+| `brainkit work` / `work show <thread>`                | What is open, where it stands and what waits for you                                              |
 | `brainkit watch add <folder>` / `drop`                | Watch a folder elsewhere on the machine; take in the drop folder now                              |
 | `brainkit targets` / `update <target>`                | How far behind each target is; bring it up to date                                                |
 | `brainkit machines` / `role writer`                   | Who writes and who mirrors; make this machine the writer                                          |

@@ -1263,6 +1263,12 @@ def commit(ws: Workspace, message: str, *, run: Run = _run) -> str:
     forget = ("--literal-pathspecs", "rm", "-r", "-f", "--cached", "--quiet")
     for path in ws.nested():
         git(*forget, "--ignore-unmatch", "--", path)
+    # (Ignoring a file does nothing for one that was committed before.)
+    held = [*workspace.untracked_files(ws.root)]
+    # (And under whatever name a copy of the list was saved in the workspace.)
+    marked = git("grep", "--cached", "-l", "-z", "-E", workspace.WORK_MARK)
+    held += [name for name in marked.stdout.split("\0") if name]
+    git("update-index", "--force-remove", "--", *held)
     for entry in git("ls-files", "--stage", "-z").stdout.split("\0"):
         kind, _, path = entry.partition("\t")
         if kind.startswith("160000"):  # a gitlink: an embedded repository

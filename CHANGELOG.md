@@ -8,6 +8,12 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Research in the `fast` mode named researchkit's sources itself, so it missed
+  the ones the `harness-fast` preset has gained since (Codex in fast mode and
+  Opus). The preset now decides.
+
 ## [0.9.0] - 2026-12-23
 
 One list of what is open, the same on every machine; and where two sources

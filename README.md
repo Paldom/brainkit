@@ -114,22 +114,22 @@ every line is brainkit's real output, shortened.</sub>
 
 ## Features
 
-| Feature                 | What you get                                                                                                | Read more                                                            |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| **Drop and watch**      | Copy a file in, or `watch add` a synced Drive or Dropbox folder: each file becomes a cited record           | [Workspace](docs/workspace.md#start-one)                             |
-| **Cited search**        | Every hit carries its level, its score and its source                                                       | [Look inside a brain](docs/concepts.md#the-bundle-is-a-pyramid)      |
-| **Context, map, sweep** | Several phrasings merged; every note on a map; a whole scope read in batches                                | [Finding](#finding)                                                  |
-| **Public and private**  | Public unless a signal says otherwise; `--max-sensitivity public` is a ceiling; open questions wait for you | [Privacy](#privacy)                                                  |
-| **Forget and label**    | "Forget X" hides at once; "make X public" relabels                                                          | [Workspace](docs/workspace.md#start-one)                             |
-| **Gold and statements** | What you declared true ranks first; `statements` lists decision-like turns from saved sessions              | [How it works](#how-it-works)                                        |
-| **Gated writes**        | No note without provenance; rewrites cannot quietly shrink a page                                           | [Why brainkit](#why-brainkit)                                        |
-| **Targets**             | Docs, reports and skills kept current by plan or pull request                                               | [Targets](docs/workspace.md#targets-what-the-brain-is-for)           |
-| **Linked projects**     | Read another repository or folder as context, without copying it                                            | [Links](docs/workspace.md#linked-context-other-projects-and-folders) |
-| **Brains in levels**    | A main brain reads its sub-brains; a project brain reads the brain above it                                 | [Sub-brains](docs/workspace.md#sub-brains-one-brain-over-several)    |
-| **Scheduled research**  | Standing questions re-run; a daily round keeps the brain current                                            | [Schedule](docs/workspace.md#research-on-a-schedule)                 |
-| **Work list**           | One to-do list on all your machines: you type, agents tick, finished work becomes a searchable record       | [Work](docs/workspace.md#work-what-is-open)                          |
-| **Sync without merges** | One machine writes, the others read and queue; the writer role can move                                     | [Several machines](#from-research-to-a-public-skill)                 |
-| **Any agent**           | A skill and plugin for Claude Code, a pointer for `AGENTS.md`, an MCP server                                | [Agents](#use-it-from-your-agent)                                    |
+| Feature                 | What you get                                                                                                | Read more                                                       |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| **Drop and watch**      | Copy a file in, or `watch add` a synced Drive or Dropbox folder: each file becomes a cited record           | [Workspace](docs/workspace.md#start-one)                        |
+| **Cited search**        | Every hit carries its level, its score and its source                                                       | [Look inside a brain](docs/concepts.md#the-bundle-is-a-pyramid) |
+| **Context, map, sweep** | Several phrasings merged; every note on a map; a whole scope read in batches                                | [Finding](#finding)                                             |
+| **Public and private**  | Public unless a signal says otherwise; `--max-sensitivity public` is a ceiling; open questions wait for you | [Privacy](#privacy)                                             |
+| **Forget and label**    | "Forget X" hides at once; "make X public" relabels                                                          | [Workspace](docs/workspace.md#start-one)                        |
+| **Gold and statements** | What you declared true ranks first; `statements` lists decision-like turns from saved sessions              | [How it works](#how-it-works)                                   |
+| **Gated writes**        | No note without provenance; rewrites cannot quietly shrink a page                                           | [Why brainkit](#why-brainkit)                                   |
+| **Targets**             | Docs, reports and skills kept current by plan or pull request                                               | [Targets](docs/workspace.md#targets-what-the-brain-is-for)      |
+| **Linked projects**     | Follow another repository or folder as context: chosen files are filed as notes, nothing is moved           | [Links](docs/workspace.md#linked-context)                       |
+| **Brains in levels**    | A main brain reads its sub-brains; a project brain reads the brain above it                                 | [Sub-brains](docs/workspace.md#brains-in-levels)                |
+| **Scheduled research**  | Standing questions re-run; a daily round keeps the brain current                                            | [Schedule](docs/workspace.md#research-and-the-daily-round)      |
+| **Work list**           | One to-do list on all your machines: you type, agents tick, finished work becomes a searchable record       | [Work](docs/workspace.md#work-what-is-open)                     |
+| **Sync without merges** | One machine writes, the others read and queue; the writer role can move                                     | [Several machines](#from-research-to-a-public-skill)            |
+| **Any agent**           | A skill and plugin for Claude Code, a pointer for `AGENTS.md`, an MCP server                                | [Agents](#use-it-from-your-agent)                               |
 
 Measured on 20 fixed questions, Claude and Codex each consulted the brain 20/20
 times and answered 20/20 right:

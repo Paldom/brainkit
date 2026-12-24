@@ -8,11 +8,20 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-24
+
+A fix for research in the fast mode, and corrections to the docs.
+
 ### Fixed
 
 - Research in the `fast` mode named researchkit's sources itself, so it missed
   the ones the `harness-fast` preset has gained since (Codex in fast mode and
   Opus). The preset now decides.
+- The README said a linked folder is read without copying it. The files a link
+  includes are copied into the brain as notes; the folder itself stays where it
+  is.
+- Four links in the README and the design notes led to headings of the workspace
+  guide that no longer exist.
 
 ## [0.9.0] - 2026-12-23
 
@@ -225,7 +234,7 @@ material is public unless something marks it private.
   updates looks through them. `--no-subs` or `BRAINKIT_NO_SUBS=1` reads the main
   brain alone. A project brain also reads the brain above it (the workspace that
   names it as a sub-brain), with nothing to configure. Guide:
-  [Sub-brains](docs/workspace.md#sub-brains-one-brain-over-several).
+  [Sub-brains](docs/workspace.md#brains-in-levels).
 
 ### Changed
 
@@ -1015,7 +1024,8 @@ frontmatter and regenerate the indexes.
 - Full toolchain: uv packaging, ruff, strict mypy, pytest with branch coverage,
   pre-commit, CI quality gate, and release automation.
 
-[unreleased]: https://github.com/Paldom/brainkit/compare/v0.9.0...HEAD
+[unreleased]: https://github.com/Paldom/brainkit/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/Paldom/brainkit/releases/tag/v0.9.1
 [0.9.0]: https://github.com/Paldom/brainkit/releases/tag/v0.9.0
 [0.8.1]: https://github.com/Paldom/brainkit/releases/tag/v0.8.1
 [0.8.0]: https://github.com/Paldom/brainkit/releases/tag/v0.8.0
